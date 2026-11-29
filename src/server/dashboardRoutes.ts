@@ -721,11 +721,11 @@ export function registerDashboardRoutes(
   // Direct image upload (to Discord #log-logoto or free third-party host)
   const MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
   const rawImageParser = express.raw({
-    type: ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'application/octet-stream'],
+    type: '*/*',
     limit: MAX_UPLOAD_BYTES,
   });
 
-  // Anti-spam protection for third-party hosts (ImgBB / sxcu.net) and Discord uploads
+  // Anti-spam protection for third-party hosts (ImgBB / Freeimage / Imgur / sxcu.net / Catbox) and Discord uploads
   type UploadProvider = 'thirdparty' | 'discord';
   const UPLOAD_LIMITS: Record<
     UploadProvider,
@@ -751,11 +751,13 @@ export function registerDashboardRoutes(
   const DEDUPE_TTL_MS = 24 * 60 * 60_000;
   const DEDUPE_MAX_ENTRIES = 300;
   const IMGBB_BACKOFF_MS = 10 * 60_000;
+  const SXCU_DEFAULT_BACKOFF_MS = 60_000;
 
   const activeUploadsByUser = new Set<string>();
   const userUploadTimestamps = new Map<string, number[]>();
   let globalThirdPartyTimestamps: number[] = [];
   let imgbbBackoffUntil = 0;
+  let sxcuBackoffUntil = 0;
   const thirdPartyDedupeCache = new Map<
     string,
     { url: string; hostName: string; expiresAt: number }
@@ -940,75 +942,188 @@ export function registerDashboardRoutes(
     return null;
   }
 
+  function normalizeEnvSecret(raw?: string): string {
+    if (!raw) return '';
+    return raw.trim().replace(/^["']|["']$/g, '').trim();
+  }
+
   async function uploadToThirdPartyHost(
     buf: Buffer,
     filename: string,
     mime: string
   ): Promise<{ url: string; hostName: string }> {
-    const imgbbKey = process.env.IMGBB_API_KEY?.trim();
+    const failures: string[] = [];
+
+    // 1. ImgBB (if IMGBB_API_KEY is configured)
+    const imgbbKey = normalizeEnvSecret(process.env.IMGBB_API_KEY);
     if (imgbbKey && Date.now() >= imgbbBackoffUntil) {
       try {
         const form = new FormData();
-        form.append('key', imgbbKey);
-        form.append('image', buf.toString('base64'));
+        form.append('image', new Blob([new Uint8Array(buf)], { type: mime }), filename);
         form.append('name', filename.replace(/\.[^.]+$/, ''));
 
-        const resp = await fetch('https://api.imgbb.com/1/upload', {
-          method: 'POST',
-          body: form,
-          signal: AbortSignal.timeout(20_000),
-        });
+        const resp = await fetch(
+          `https://api.imgbb.com/1/upload?key=${encodeURIComponent(imgbbKey)}`,
+          {
+            method: 'POST',
+            body: form,
+            signal: AbortSignal.timeout(30_000),
+          }
+        );
+
         if (resp.status === 429) {
           imgbbBackoffUntil = Date.now() + IMGBB_BACKOFF_MS;
+          failures.push('ImgBB:429');
+          console.warn('[Logoto] ImgBB rate-limited (429); backing off 10m.');
         } else if (resp.ok) {
           const json = (await resp.json()) as {
             success?: boolean;
-            data?: { image?: { url?: string }; url?: string };
+            data?: { image?: { url?: string }; url?: string; display_url?: string };
           };
-          const url = json.data?.image?.url || json.data?.url || '';
+          const url = (
+            json.data?.image?.url ||
+            json.data?.url ||
+            json.data?.display_url ||
+            ''
+          ).trim();
           if (json.success && isSafeImageUrl(url)) {
             return { url, hostName: 'ImgBB' };
           }
-        } else if (resp.status === 400 || resp.status === 403) {
+          failures.push('ImgBB:invalid-response');
+          console.warn('[Logoto] ImgBB returned unexpected payload.');
+        } else {
           const errText = (await resp.text().catch(() => '')).toLowerCase();
+          failures.push(`ImgBB:${resp.status}`);
           if (
-            errText.includes('rate') ||
-            errText.includes('limit') ||
-            errText.includes('flood') ||
-            errText.includes('spam')
+            resp.status === 400 ||
+            resp.status === 401 ||
+            resp.status === 403
           ) {
-            imgbbBackoffUntil = Date.now() + IMGBB_BACKOFF_MS;
+            if (
+              errText.includes('rate') ||
+              errText.includes('limit') ||
+              errText.includes('flood') ||
+              errText.includes('spam') ||
+              errText.includes('invalid api') ||
+              errText.includes('expired')
+            ) {
+              imgbbBackoffUntil = Date.now() + IMGBB_BACKOFF_MS;
+            }
+          }
+          console.warn(`[Logoto] ImgBB upload failed (${resp.status}).`);
+        }
+      } catch (err) {
+        failures.push('ImgBB:network');
+        console.warn('[Logoto] ImgBB upload error:', err instanceof Error ? err.message : err);
+      }
+    }
+
+    // 2. Freeimage.host (if FREEIMAGE_API_KEY is configured)
+    const freeimageKey = normalizeEnvSecret(process.env.FREEIMAGE_API_KEY);
+    if (freeimageKey) {
+      try {
+        const freeForm = new FormData();
+        freeForm.append('key', freeimageKey);
+        freeForm.append('action', 'upload');
+        freeForm.append('source', new Blob([new Uint8Array(buf)], { type: mime }), filename);
+        freeForm.append('format', 'json');
+
+        const freeResp = await fetch('https://freeimage.host/api/1/upload', {
+          method: 'POST',
+          body: freeForm,
+          signal: AbortSignal.timeout(25_000),
+        });
+        if (freeResp.ok) {
+          const freeJson = (await freeResp.json()) as {
+            status_code?: number;
+            image?: { url?: string; display_url?: string };
+          };
+          const url = (freeJson.image?.url || freeJson.image?.display_url || '').trim();
+          if (freeJson.status_code === 200 && isSafeImageUrl(url)) {
+            return { url, hostName: 'Freeimage.host' };
           }
         }
+        failures.push(`Freeimage:${freeResp.status}`);
       } catch {
-        // Fall through to sxcu.net fallback
+        failures.push('Freeimage:network');
       }
     }
 
-    // sxcu.net (free, permanent, no API key required)
-    try {
-      const sxcuForm = new FormData();
-      sxcuForm.append('file', new Blob([new Uint8Array(buf)], { type: mime }), filename);
-      sxcuForm.append('noembed', '1');
-
-      const sxcuResp = await fetch('https://sxcu.net/api/files/create', {
-        method: 'POST',
-        headers: { 'User-Agent': 'LogotoBot/2.0' },
-        body: sxcuForm,
-        signal: AbortSignal.timeout(20_000),
-      });
-      if (sxcuResp.ok) {
-        const sxcuJson = (await sxcuResp.json()) as { url?: string };
-        const url = typeof sxcuJson.url === 'string' ? sxcuJson.url.trim() : '';
-        if (isSafeImageUrl(url)) {
-          return { url, hostName: 'sxcu.net' };
+    // 3. Imgur (if IMGUR_CLIENT_ID is configured)
+    const imgurClientId = normalizeEnvSecret(process.env.IMGUR_CLIENT_ID);
+    if (imgurClientId) {
+      try {
+        const imgurForm = new FormData();
+        imgurForm.append('image', new Blob([new Uint8Array(buf)], { type: mime }), filename);
+        imgurForm.append('type', 'file');
+        const imgurResp = await fetch('https://api.imgur.com/3/image', {
+          method: 'POST',
+          headers: { Authorization: `Client-ID ${imgurClientId}` },
+          body: imgurForm,
+          signal: AbortSignal.timeout(25_000),
+        });
+        if (imgurResp.ok) {
+          const imgurJson = (await imgurResp.json()) as {
+            success?: boolean;
+            data?: { link?: string };
+          };
+          const url = (imgurJson.data?.link || '').trim();
+          if (imgurJson.success && isSafeImageUrl(url)) {
+            return { url, hostName: 'Imgur' };
+          }
         }
+        failures.push(`Imgur:${imgurResp.status}`);
+      } catch {
+        failures.push('Imgur:network');
       }
-    } catch {
-      // Fallback to Catbox / Freeimage.host
     }
 
-    // Catbox.moe fallback (free, permanent, no API key required)
+    // 4. sxcu.net (free, permanent, no API key required; respects 4/min rate limit)
+    if (Date.now() >= sxcuBackoffUntil) {
+      try {
+        const sxcuForm = new FormData();
+        sxcuForm.append('file', new Blob([new Uint8Array(buf)], { type: mime }), filename);
+        sxcuForm.append('noembed', '1');
+
+        const sxcuResp = await fetch('https://sxcu.net/api/files/create', {
+          method: 'POST',
+          headers: { 'User-Agent': 'LogotoBot/2.0' },
+          body: sxcuForm,
+          signal: AbortSignal.timeout(25_000),
+        });
+
+        const remaining = sxcuResp.headers.get('x-ratelimit-remaining');
+        const resetAfterSec = Number(
+          sxcuResp.headers.get('x-ratelimit-reset-after') ||
+            sxcuResp.headers.get('retry-after') ||
+            '0'
+        );
+        if (sxcuResp.status === 429 || remaining === '0') {
+          const waitMs =
+            Number.isFinite(resetAfterSec) && resetAfterSec > 0
+              ? Math.min(5 * 60_000, Math.ceil(resetAfterSec * 1000))
+              : SXCU_DEFAULT_BACKOFF_MS;
+          sxcuBackoffUntil = Date.now() + waitMs;
+        }
+
+        if (sxcuResp.ok) {
+          const sxcuJson = (await sxcuResp.json()) as { url?: string };
+          const url = typeof sxcuJson.url === 'string' ? sxcuJson.url.trim() : '';
+          if (isSafeImageUrl(url)) {
+            return { url, hostName: 'sxcu.net' };
+          }
+          failures.push('sxcu:invalid-response');
+        } else {
+          failures.push(`sxcu:${sxcuResp.status}`);
+        }
+      } catch {
+        failures.push('sxcu:network');
+      }
+    } else {
+      failures.push('sxcu:backoff');
+    }
+
+    // 5. Catbox.moe fallback (free, permanent, no API key required; may reject datacenter IPs)
     try {
       const form = new FormData();
       form.append('reqtype', 'fileupload');
@@ -1025,37 +1140,12 @@ export function registerDashboardRoutes(
           return { url: text, hostName: 'Catbox' };
         }
       }
+      failures.push(`Catbox:${resp.status}`);
     } catch {
-      // Fallback to Freeimage.host
+      failures.push('Catbox:network');
     }
 
-    // Optional Freeimage.host fallback if FREEIMAGE_API_KEY is configured
-    const freeimageKey = process.env.FREEIMAGE_API_KEY?.trim();
-    if (freeimageKey) {
-      const freeForm = new FormData();
-      freeForm.append('key', freeimageKey);
-      freeForm.append('action', 'upload');
-      freeForm.append('source', buf.toString('base64'));
-      freeForm.append('format', 'json');
-
-      const freeResp = await fetch('https://freeimage.host/api/1/upload', {
-        method: 'POST',
-        body: freeForm,
-        signal: AbortSignal.timeout(20_000),
-      });
-      if (freeResp.ok) {
-        const freeJson = (await freeResp.json()) as {
-          status_code?: number;
-          image?: { url?: string };
-        };
-        const url = freeJson.image?.url || '';
-        if (freeJson.status_code === 200 && isSafeImageUrl(url)) {
-          return { url, hostName: 'Freeimage.host' };
-        }
-      }
-    }
-
-    throw new Error('Third-party image hosts are temporarily unavailable.');
+    throw new Error(`Third-party image hosts unavailable (${failures.join(', ') || 'none'}).`);
   }
 
   function uploadRateLimitMiddleware(
@@ -1232,9 +1322,9 @@ export function registerDashboardRoutes(
           return;
         }
 
-        recordUploadAttempt(session.user.id, 'thirdparty');
         try {
           const result = await uploadToThirdPartyHost(buf, safeFilename, detected.mime);
+          recordUploadAttempt(session.user.id, 'thirdparty');
           if (thirdPartyDedupeCache.size >= DEDUPE_MAX_ENTRIES) {
             const oldestKey = thirdPartyDedupeCache.keys().next().value;
             if (oldestKey) thirdPartyDedupeCache.delete(oldestKey);
@@ -1251,9 +1341,17 @@ export function registerDashboardRoutes(
           });
         } catch (err) {
           console.warn('[Logoto] Third-party image upload error:', err);
+          const retryWaitSec =
+            sxcuBackoffUntil > Date.now()
+              ? Math.max(1, Math.ceil((sxcuBackoffUntil - Date.now()) / 1000))
+              : undefined;
           res.status(502).json({
+            code: 'THIRDPARTY_UNAVAILABLE',
+            retryAfterSeconds: retryWaitSec,
             error:
-              "L'hébergeur tiers est momentanément indisponible. Vous pouvez utiliser l'envoi vers Discord.",
+              reqLocale === 'en'
+                ? 'Third-party image host is temporarily unavailable. You can use Discord (#log-logoto) instead.'
+                : "L'hébergeur tiers est momentanément indisponible. Vous pouvez utiliser l'envoi vers Discord (#log-logoto).",
           });
         }
       } finally {

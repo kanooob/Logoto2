@@ -932,9 +932,17 @@ export function DashboardView({ locale }: DashboardViewProps) {
     e.target.value = '';
     if (!file || imageUploading || uploadCooldownSec > 0) return;
 
-    const allowedMimes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+    const allowedMimes = new Set([
+      'image/png',
+      'image/x-png',
+      'image/jpeg',
+      'image/jpg',
+      'image/pjpeg',
+      'image/gif',
+      'image/webp',
+    ]);
     const hasImageExt = /\.(png|jpe?g|gif|webp)$/i.test(file.name);
-    if ((file.type && !allowedMimes.has(file.type)) || (!file.type && !hasImageExt)) {
+    if ((file.type && !allowedMimes.has(file.type.toLowerCase()) && !hasImageExt) || (!file.type && !hasImageExt)) {
       setUploadStatusMsg({
         kind: 'err',
         text: isFr
@@ -998,7 +1006,7 @@ export function DashboardView({ locale }: DashboardViewProps) {
       };
 
       if (!res.ok || !data.url) {
-        if (typeof data.retryAfterSeconds === 'number' && data.retryAfterSeconds > 0) {
+        if (res.status === 429 && typeof data.retryAfterSeconds === 'number' && data.retryAfterSeconds > 0) {
           setUploadCooldownSec(Math.ceil(data.retryAfterSeconds));
         }
         setUploadStatusMsg({
@@ -2295,7 +2303,11 @@ export function DashboardView({ locale }: DashboardViewProps) {
                           role="radio"
                           aria-checked={uploadProvider === 'discord'}
                           disabled={imageUploading}
-                          onClick={() => setUploadProvider('discord')}
+                          onClick={() => {
+                            setUploadProvider('discord');
+                            setUploadCooldownSec(0);
+                            setUploadStatusMsg(null);
+                          }}
                           className={`min-w-0 h-9 sm:h-8 px-2.5 sm:px-3 inline-flex items-center justify-center rounded-md text-xs font-semibold transition-colors cursor-pointer text-center disabled:opacity-60 ${
                             uploadProvider === 'discord'
                               ? 'bg-[#8c935d] text-[#F2F3F5]'
@@ -2340,13 +2352,30 @@ export function DashboardView({ locale }: DashboardViewProps) {
                       </button>
 
                       {uploadStatusMsg ? (
-                        <p
-                          className={`text-xs leading-relaxed ${
-                            uploadStatusMsg.kind === 'ok' ? 'text-[#43b581]' : 'text-[#f04747]'
-                          }`}
-                        >
-                          {uploadStatusMsg.text}
-                        </p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p
+                            className={`text-xs leading-relaxed ${
+                              uploadStatusMsg.kind === 'ok' ? 'text-[#43b581]' : 'text-[#f04747]'
+                            }`}
+                          >
+                            {uploadStatusMsg.text}
+                          </p>
+                          {uploadStatusMsg.kind === 'err' &&
+                            uploadProvider === 'thirdparty' &&
+                            detail.configured && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setUploadProvider('discord');
+                                  setUploadCooldownSec(0);
+                                  setUploadStatusMsg(null);
+                                }}
+                                className="inline-flex items-center h-7 px-2.5 rounded bg-[#2b2d31] hover:bg-[#313338] border border-white/15 text-[11px] font-semibold text-[#F2F3F5] cursor-pointer whitespace-nowrap"
+                              >
+                                {isFr ? 'Passer à Discord (#log-logoto)' : 'Switch to Discord (#log-logoto)'}
+                              </button>
+                            )}
+                        </div>
                       ) : (
                         <p className="text-[11px] text-[#b9bbbe]">
                           {uploadProvider === 'discord'
