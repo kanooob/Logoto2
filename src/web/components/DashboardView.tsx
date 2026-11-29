@@ -1018,7 +1018,6 @@ export function DashboardView({ locale }: DashboardViewProps) {
         return;
       }
 
-      const copied = await copyTextToClipboard(data.url);
       const hostLabel = data.hostName || (uploadProvider === 'discord' ? 'Discord' : 'Web');
 
       if (!data.deduplicated) {
@@ -1026,19 +1025,12 @@ export function DashboardView({ locale }: DashboardViewProps) {
       }
 
       setDraftValue(data.url);
-      setCopiedImageUrl(copied);
-      if (copied) {
-        window.setTimeout(() => setCopiedImageUrl(false), 2500);
-      }
+      setCopiedImageUrl(false);
       setUploadStatusMsg({
         kind: 'ok',
-        text: copied
-          ? isFr
-            ? `Image hébergée (${hostLabel}) — lien inséré et copié !`
-            : `Image hosted (${hostLabel}) — link inserted & copied!`
-          : isFr
-            ? `Image hébergée (${hostLabel}) — lien inséré ci-dessus.`
-            : `Image hosted (${hostLabel}) — link inserted above.`,
+        text: isFr
+          ? `Image hébergée (${hostLabel}) — lien inséré ci-dessus.`
+          : `Image hosted (${hostLabel}) — link inserted above.`,
       });
     } catch {
       setUploadStatusMsg({
