@@ -33,6 +33,7 @@ interface VerifiedGuildState {
 }
 
 const verifiedGuildCache = new Map<string, VerifiedGuildState>();
+const lastTamperedWarnByGuild = new Map<string, string>();
 
 function getSigningSecret(): string | null {
   return process.env.CONFIG_SIGNING_SECRET?.trim() || process.env.TOKEN?.trim() || null;
@@ -747,9 +748,13 @@ export async function getGuildConfig(guild: Guild): Promise<GuildConfig> {
     (secretConfigured && !parsed.hasSignature && Boolean(cached?.signed));
 
   if (tampered) {
-    console.warn(
-      `[Logoto] Ignored tampered or stripped config topic on guild ${guild.id}/${logChannel.id}.`
-    );
+    const warnKey = `${logChannel.id}:${logChannel.topic ?? ''}`;
+    if (lastTamperedWarnByGuild.get(guild.id) !== warnKey) {
+      lastTamperedWarnByGuild.set(guild.id, warnKey);
+      console.warn(
+        `[Logoto] Ignored tampered or stripped config topic on guild ${guild.id}/${logChannel.id}.`
+      );
+    }
     return {
       timezone: cached?.timezone ?? DEFAULT_TIMEZONE,
       locale: cached?.locale ?? DEFAULT_LOCALE,
@@ -762,6 +767,7 @@ export async function getGuildConfig(guild: Guild): Promise<GuildConfig> {
     };
   }
 
+  lastTamperedWarnByGuild.delete(guild.id);
   const restoreRoleEnabled = botHasRestoreRole;
 
   verifiedGuildCache.set(guild.id, {
@@ -836,6 +842,7 @@ export async function setGuildConfig(
     }
   }
 
+  lastTamperedWarnByGuild.delete(guild.id);
   verifiedGuildCache.set(guild.id, {
     categoryId: category.id,
     logChannelId: logChannel.id,

@@ -81,13 +81,35 @@ async function buildMainSettingsPayload(guild: Guild, fallbackLocale?: Supported
   const events = await listEvents(guild);
   const localTime = formatLocalDateTimeDisplay(config.timezone, locale);
 
-  const lines = events.slice(0, 20).map((ev) => {
-    const chName = buildEventChannelName(ev.type, ev.day, ev.month);
-    return `• **\`${chName}\`** (<#${ev.channel.id}>) — ${truncateValue(ev.value, 50)}`;
-  });
+  const MAX_FIELD_VALUE_LENGTH = 1024;
+  const MAX_VISIBLE_EVENTS = 20;
+  const lines: string[] = [];
+  let totalLength = 0;
 
-  if (events.length > 20) {
-    lines.push(`… (+${events.length - 20})`);
+  for (let i = 0; i < Math.min(events.length, MAX_VISIBLE_EVENTS); i++) {
+    const ev = events[i];
+    const chName = buildEventChannelName(ev.type, ev.day, ev.month);
+    const line = `• **\`${chName}\`** (<#${ev.channel.id}>) — ${truncateValue(ev.value, 50)}`;
+    const remaining = events.length - (i + 1);
+    const overflowLine = remaining > 0 ? `\n… (+${remaining})` : '';
+    const nextLength = lines.length === 0 ? line.length : totalLength + 1 + line.length;
+
+    if (nextLength + overflowLine.length > MAX_FIELD_VALUE_LENGTH) {
+      break;
+    }
+
+    lines.push(line);
+    totalLength = nextLength;
+  }
+
+  if (events.length > lines.length) {
+    const remaining = events.length - lines.length;
+    const overflowText = `… (+${remaining})`;
+    if (lines.length === 0) {
+      lines.push(overflowText.slice(0, MAX_FIELD_VALUE_LENGTH));
+    } else {
+      lines.push(overflowText);
+    }
   }
 
   const warningNote = !config.logChannel ? `\n\n⚠️ ${t(locale, 'settingsNotConfigured')}` : '';
