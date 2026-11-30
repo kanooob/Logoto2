@@ -797,9 +797,12 @@ export async function handleSettingsInteraction(
         .setLabel(t(locale, 'setupTzModalLabel'))
         .setStyle(TextInputStyle.Short)
         .setPlaceholder('Europe/Paris / UTC+1')
-        .setValue(config.timezone)
         .setRequired(true)
         .setMaxLength(64);
+
+      if (config.timezone) {
+        input.setValue(config.timezone.slice(0, 64));
+      }
 
       modal.addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(input));
       await interaction.showModal(modal);

@@ -282,13 +282,18 @@ export function registerDashboardRoutes(
     try {
       const normalizedTz = normalizeTimeZone(rawTz) ?? 'UTC';
       const existing = await getGuildConfig(guild);
-      const { logChannel, created } = await ensureLogChannel(guild);
       const todayKey = getLocalDateParts(normalizedTz).dateKey;
+      const initialLastRunDate = existing.lastRunDate ?? todayKey;
+      const { logChannel, created } = await ensureLogChannel(guild, {
+        timezone: normalizedTz,
+        locale: rawLocale,
+        lastRunDate: initialLastRunDate,
+      });
 
       const updated = await setGuildConfig(guild, {
         timezone: normalizedTz,
         locale: rawLocale,
-        lastRunDate: existing.lastRunDate ?? todayKey,
+        lastRunDate: initialLastRunDate,
       });
 
       if (wantRestoreRole) {

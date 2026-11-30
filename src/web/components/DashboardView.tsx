@@ -164,8 +164,10 @@ export function DashboardView({ locale }: DashboardViewProps) {
   const [detail, setDetail] = useState<GuildDetail | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const [pendingAction, setPendingAction] = useState<
-    'restore_enable' | 'restore_disable' | 'restore_sync' | null
+    'locale' | 'timezone' | 'restore_enable' | 'restore_disable' | 'restore_sync' | null
   >(null);
+  const [pendingTimezone, setPendingTimezone] = useState<string | null>(null);
+  const [botConfigFeedback, setBotConfigFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [bannerMsg, setBannerMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   // Setup wizard form (for unconfigured servers)
@@ -270,6 +272,8 @@ export function DashboardView({ locale }: DashboardViewProps) {
       setDetail((prev) => (prev?.guild.id === guildId ? prev : null));
       setFormOpen(false);
       setConfirmDeleteId(null);
+      setBotConfigFeedback(null);
+      setPendingTimezone(null);
       try {
         const res = await apiFetch(`/api/dashboard/guilds/${encodeURIComponent(guildId)}`);
         if (!res.ok) {
@@ -551,17 +555,27 @@ export function DashboardView({ locale }: DashboardViewProps) {
     syncRestoreRole?: boolean;
   }) => {
     if (!detail) return;
-    setActionBusy(true);
-    setPendingAction(
+    const isRestoreUpdate =
+      updates.restoreRole !== undefined || Boolean(updates.syncRestoreRole);
+    const nextPendingAction =
       updates.restoreRole === true
         ? 'restore_enable'
         : updates.restoreRole === false
           ? 'restore_disable'
           : updates.syncRestoreRole
             ? 'restore_sync'
-            : null
-    );
+            : updates.timezone !== undefined
+              ? 'timezone'
+              : updates.locale !== undefined
+                ? 'locale'
+                : null;
+
+    if (isRestoreUpdate) {
+      setActionBusy(true);
+    }
+    setPendingAction(nextPendingAction);
     setBannerMsg(null);
+    setBotConfigFeedback(null);
     try {
       const res = await apiFetch(
         `/api/dashboard/guilds/${encodeURIComponent(detail.guild.id)}/config`,
@@ -572,12 +586,11 @@ export function DashboardView({ locale }: DashboardViewProps) {
       );
       const data = (await res.json().catch(() => null)) as (GuildDetail & { error?: string }) | null;
       if (!res.ok || !data) {
-        setBannerMsg({
-          kind: 'err',
-          text:
-            data?.error ||
-            (isFr ? 'Échec de la mise à jour sur Discord.' : 'Discord configuration update failed.'),
-        });
+        const errText =
+          data?.error ||
+          (isFr ? 'Échec de la mise à jour sur Discord.' : 'Discord configuration update failed.');
+        setBannerMsg({ kind: 'err', text: errText });
+        setBotConfigFeedback({ kind: 'err', text: errText });
         return;
       }
       setDetail(data);
@@ -615,48 +628,65 @@ export function DashboardView({ locale }: DashboardViewProps) {
           });
           return;
         }
-        setBannerMsg({
-          kind: 'ok',
-          text: isFr
-            ? `Rôle Logoto Restore activé et synchronisé sur ${syncedCount} salon(s) Logoto.`
-            : `Logoto Restore role enabled and synced across ${syncedCount} Logoto channel(s).`,
-        });
+        const okText = isFr
+          ? `Rôle Logoto Restore activé et synchronisé sur ${syncedCount} salon(s) Logoto.`
+          : `Logoto Restore role enabled and synced across ${syncedCount} Logoto channel(s).`;
+        setBannerMsg({ kind: 'ok', text: okText });
+        setBotConfigFeedback({ kind: 'ok', text: okText });
         return;
       }
 
       if (updates.restoreRole === false) {
-        setBannerMsg({
-          kind: 'ok',
-          text: isFr
-            ? 'Rôle Logoto Restore désactivé et supprimé du serveur.'
-            : 'Logoto Restore role disabled and removed from the server.',
-        });
+        const okText = isFr
+          ? 'Rôle Logoto Restore désactivé et supprimé du serveur.'
+          : 'Logoto Restore role disabled and removed from the server.';
+        setBannerMsg({ kind: 'ok', text: okText });
+        setBotConfigFeedback({ kind: 'ok', text: okText });
         return;
       }
 
       if (updates.syncRestoreRole) {
-        setBannerMsg({
-          kind: 'ok',
-          text: isFr
-            ? `Permissions de Logoto Restore synchronisées sur ${syncedCount} salon(s) Logoto.`
-            : `Logoto Restore permissions synced across ${syncedCount} Logoto channel(s).`,
-        });
+        const okText = isFr
+          ? `Permissions de Logoto Restore synchronisées sur ${syncedCount} salon(s) Logoto.`
+          : `Logoto Restore permissions synced across ${syncedCount} Logoto channel(s).`;
+        setBannerMsg({ kind: 'ok', text: okText });
+        setBotConfigFeedback({ kind: 'ok', text: okText });
         return;
       }
 
-      setBannerMsg({
-        kind: 'ok',
-        text: isFr ? 'Configuration du bot mise à jour.' : 'Bot configuration updated.',
-      });
+      if (updates.timezone !== undefined) {
+        const okText = isFr
+          ? `Fuseau horaire enregistré : ${data.config.timezone} (heure locale : ${data.config.localTime}).`
+          : `Timezone saved: ${data.config.timezone} (local time: ${data.config.localTime}).`;
+        setBannerMsg({ kind: 'ok', text: okText });
+        setBotConfigFeedback({ kind: 'ok', text: okText });
+        return;
+      }
+
+      if (updates.locale !== undefined) {
+        const langName = data.config.locale === 'fr' ? 'Français' : 'English';
+        const okText = isFr
+          ? `Langue du bot mise à jour : ${langName}.`
+          : `Bot language updated: ${langName}.`;
+        setBannerMsg({ kind: 'ok', text: okText });
+        setBotConfigFeedback({ kind: 'ok', text: okText });
+        return;
+      }
+
+      const fallbackOk = isFr ? 'Configuration du bot mise à jour.' : 'Bot configuration updated.';
+      setBannerMsg({ kind: 'ok', text: fallbackOk });
+      setBotConfigFeedback({ kind: 'ok', text: fallbackOk });
     } catch {
-      setBannerMsg({
-        kind: 'err',
-        text: isFr
-          ? 'Erreur réseau ou délai dépassé lors de la communication avec Discord. Réessayez.'
-          : 'Network error or timeout while communicating with Discord. Please try again.',
-      });
+      const netErr = isFr
+        ? 'Erreur réseau ou délai dépassé lors de la communication avec Discord. Réessayez.'
+        : 'Network error or timeout while communicating with Discord. Please try again.';
+      setBannerMsg({ kind: 'err', text: netErr });
+      setBotConfigFeedback({ kind: 'err', text: netErr });
     } finally {
-      setActionBusy(false);
+      setPendingTimezone(null);
+      if (isRestoreUpdate) {
+        setActionBusy(false);
+      }
       setPendingAction(null);
     }
   };
@@ -665,14 +695,14 @@ export function DashboardView({ locale }: DashboardViewProps) {
     e.preventDefault();
     const norm = normalizeTimeZone(customTzInput);
     if (!norm) {
-      setBannerMsg({
-        kind: 'err',
-        text: isFr
-          ? 'Fuseau invalide. Exemple : Europe/Paris, America/Toronto, UTC+1.'
-          : 'Invalid timezone. Example: Europe/Paris, America/Toronto, UTC+1.',
-      });
+      const errText = isFr
+        ? 'Fuseau invalide. Exemple : Europe/Paris, Asia/Pyongyang, UTC+1.'
+        : 'Invalid timezone. Example: Europe/Paris, Asia/Pyongyang, UTC+1.';
+      setBannerMsg({ kind: 'err', text: errText });
+      setBotConfigFeedback({ kind: 'err', text: errText });
       return;
     }
+    setPendingTimezone(norm);
     void handleUpdateConfig({ timezone: norm });
   };
 
@@ -1703,6 +1733,7 @@ export function DashboardView({ locale }: DashboardViewProps) {
                 type="text"
                 value={setupTz}
                 onChange={(e) => setSetupTz(e.target.value)}
+                placeholder="Europe/Paris, Asia/Pyongyang, UTC+1"
                 list="common-tz-list"
                 className="w-full h-11 px-3 rounded-lg bg-[#1e1f22] border border-white/10 text-sm font-mono text-[#F2F3F5]"
               />
@@ -1771,15 +1802,23 @@ export function DashboardView({ locale }: DashboardViewProps) {
 
             <div className="grid grid-cols-1 md:grid-cols-12 gap-5">
               <div className="md:col-span-4 space-y-2">
-                <label className="block text-xs font-semibold text-[#b9bbbe]">
-                  {isFr ? 'Langue du bot' : 'Bot language'}
-                </label>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block text-xs font-semibold text-[#b9bbbe]">
+                    {isFr ? 'Langue du bot' : 'Bot language'}
+                  </label>
+                  {pendingAction === 'locale' && (
+                    <span className="inline-flex items-center gap-1 text-[11px] text-[#a3ab72]">
+                      <RefreshCw className="w-3 h-3 animate-spin" aria-hidden="true" />
+                      <span>{isFr ? 'Enregistrement…' : 'Saving…'}</span>
+                    </span>
+                  )}
+                </div>
                 <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[#1e1f22] border border-white/10">
                   <button
                     type="button"
-                    disabled={actionBusy}
+                    disabled={pendingAction === 'locale'}
                     onClick={() => void handleUpdateConfig({ locale: 'fr' })}
-                    className={`h-9 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                    className={`h-9 rounded-md text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 ${
                       detail.config.locale === 'fr'
                         ? 'bg-[#8c935d] text-[#F2F3F5]'
                         : 'text-[#b9bbbe] hover:text-[#F2F3F5]'
@@ -1789,9 +1828,9 @@ export function DashboardView({ locale }: DashboardViewProps) {
                   </button>
                   <button
                     type="button"
-                    disabled={actionBusy}
+                    disabled={pendingAction === 'locale'}
                     onClick={() => void handleUpdateConfig({ locale: 'en' })}
-                    className={`h-9 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                    className={`h-9 rounded-md text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 ${
                       detail.config.locale === 'en'
                         ? 'bg-[#8c935d] text-[#F2F3F5]'
                         : 'text-[#b9bbbe] hover:text-[#F2F3F5]'
@@ -1803,48 +1842,116 @@ export function DashboardView({ locale }: DashboardViewProps) {
               </div>
 
               <div className="md:col-span-4 space-y-2">
-                <label htmlFor="live-tz-select" className="block text-xs font-semibold text-[#b9bbbe]">
-                  {isFr ? 'Fuseau rapide (IANA)' : 'Quick Timezone'}
-                </label>
-                <select
-                  id="live-tz-select"
-                  disabled={actionBusy}
-                  value={COMMON_TIMEZONES.includes(detail.config.timezone) ? detail.config.timezone : ''}
-                  onChange={(e) => void handleUpdateConfig({ timezone: e.target.value })}
-                  className="w-full h-11 px-3 rounded-lg bg-[#1e1f22] border border-white/10 text-sm text-[#F2F3F5]"
-                >
-                  {!COMMON_TIMEZONES.includes(detail.config.timezone) && (
-                    <option value="">{detail.config.timezone}</option>
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="live-tz-select" className="block text-xs font-semibold text-[#b9bbbe]">
+                    {isFr ? 'Fuseau rapide (IANA)' : 'Quick Timezone'}
+                  </label>
+                  {pendingAction === 'timezone' && (
+                    <span className="inline-flex items-center gap-1 text-[11px] text-[#a3ab72]">
+                      <RefreshCw className="w-3 h-3 animate-spin" aria-hidden="true" />
+                      <span>{isFr ? 'Enregistrement…' : 'Saving…'}</span>
+                    </span>
                   )}
-                  {COMMON_TIMEZONES.map((tz) => (
-                    <option key={tz} value={tz}>
-                      {tz}
-                    </option>
-                  ))}
-                </select>
+                </div>
+                {(() => {
+                  const displayedSelectTz = pendingTimezone ?? detail.config.timezone;
+                  const isCommonTz = COMMON_TIMEZONES.includes(displayedSelectTz);
+                  return (
+                    <select
+                      id="live-tz-select"
+                      disabled={pendingAction === 'timezone'}
+                      value={isCommonTz ? displayedSelectTz : '__custom__'}
+                      onChange={(e) => {
+                        const nextTz = e.target.value;
+                        if (!nextTz || nextTz === '__custom__' || nextTz === detail.config.timezone) {
+                          return;
+                        }
+                        setPendingTimezone(nextTz);
+                        void handleUpdateConfig({ timezone: nextTz });
+                      }}
+                      className="w-full h-11 px-3 rounded-lg bg-[#1e1f22] border border-white/10 text-sm text-[#F2F3F5] disabled:opacity-60"
+                    >
+                      {!isCommonTz && (
+                        <option value="__custom__">{displayedSelectTz}</option>
+                      )}
+                      {COMMON_TIMEZONES.map((tz) => (
+                        <option key={tz} value={tz}>
+                          {tz}
+                        </option>
+                      ))}
+                    </select>
+                  );
+                })()}
               </div>
 
               <form onSubmit={handleCustomTzSubmit} className="md:col-span-4 space-y-2">
                 <label htmlFor="live-tz-custom" className="block text-xs font-semibold text-[#b9bbbe]">
-                  {isFr ? 'Fuseau personnalisé' : 'Custom timezone'}
+                  {isFr ? 'Fuseau personnalisé (IANA / UTC±)' : 'Custom timezone (IANA / UTC±)'}
                 </label>
                 <div className="flex gap-2">
                   <input
                     id="live-tz-custom"
                     type="text"
                     value={customTzInput}
+                    disabled={pendingAction === 'timezone'}
                     onChange={(e) => setCustomTzInput(e.target.value)}
-                    className="flex-1 min-w-0 h-11 px-3 rounded-lg bg-[#1e1f22] border border-white/10 text-sm font-mono text-[#F2F3F5]"
+                    placeholder="Asia/Pyongyang, Europe/Paris, UTC+1"
+                    list="live-tz-list"
+                    className="flex-1 min-w-0 h-11 px-3 rounded-lg bg-[#1e1f22] border border-white/10 text-sm font-mono text-[#F2F3F5] disabled:opacity-60"
                   />
+                  <datalist id="live-tz-list">
+                    {COMMON_TIMEZONES.map((tz) => (
+                      <option key={tz} value={tz} />
+                    ))}
+                  </datalist>
                   <button
                     type="submit"
-                    disabled={actionBusy}
-                    className="h-11 px-4 rounded-lg bg-[#313338] hover:bg-[#8c935d] border border-white/15 text-xs font-semibold text-[#F2F3F5] transition-colors cursor-pointer shrink-0"
+                    disabled={pendingAction === 'timezone'}
+                    className="inline-flex items-center justify-center gap-1.5 h-11 px-4 rounded-lg bg-[#313338] hover:bg-[#8c935d] border border-white/15 text-xs font-semibold text-[#F2F3F5] transition-colors cursor-pointer shrink-0 disabled:opacity-60"
                   >
-                    OK
+                    {pendingAction === 'timezone' && (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                    )}
+                    <span>
+                      {pendingAction === 'timezone'
+                        ? isFr
+                          ? 'Enregistrement…'
+                          : 'Saving…'
+                        : isFr
+                          ? 'Appliquer'
+                          : 'Apply'}
+                    </span>
                   </button>
                 </div>
               </form>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-[#1e1f22]/70 border border-white/[0.06] px-3.5 py-2.5 text-xs">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[#b9bbbe]">
+                <span>
+                  {isFr ? 'Fuseau actif :' : 'Active timezone:'}{' '}
+                  <strong className="font-mono text-[#F2F3F5]">{detail.config.timezone}</strong>
+                </span>
+                <span>
+                  {isFr ? 'Heure locale :' : 'Local time:'}{' '}
+                  <strong className="font-mono text-[#a3ab72]">{detail.config.localTime}</strong>
+                </span>
+              </div>
+              {botConfigFeedback && (
+                <div
+                  role="status"
+                  className={`inline-flex items-center gap-1.5 font-medium ${
+                    botConfigFeedback.kind === 'ok' ? 'text-[#43b581]' : 'text-[#f04747]'
+                  }`}
+                >
+                  {botConfigFeedback.kind === 'ok' ? (
+                    <Check className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  ) : (
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  )}
+                  <span>{botConfigFeedback.text}</span>
+                </div>
+              )}
             </div>
 
             <div className="pt-5 border-t border-white/[0.08] space-y-3">

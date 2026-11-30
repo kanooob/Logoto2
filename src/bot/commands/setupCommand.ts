@@ -171,7 +171,13 @@ export async function followAnnouncementsInLogChannel(
   logChannel: TextChannel
 ): Promise<boolean> {
   try {
-    const announcementChannel = await resolveAnnouncementChannel(guild);
+    const announcementChannel = await Promise.race([
+      resolveAnnouncementChannel(guild),
+      new Promise<null>((resolve) => {
+        const timer = setTimeout(() => resolve(null), 4_000);
+        timer.unref?.();
+      }),
+    ]);
     if (!announcementChannel) {
       console.warn(
         `[Logoto] No announcement channel resolved for /setup in guild ${guild.id} (set SUPPORT_ANNOUNCEMENT_CHANNEL_ID or SUPPORT_GUILD_ID).`
@@ -205,12 +211,17 @@ export async function followAnnouncementsInLogChannel(
 async function finalizeSetup(guild: Guild, locale: SupportedLocale, timezone: string) {
   const normalizedTz = normalizeTimeZone(timezone) ?? timezone;
   const existingConfig = await getGuildConfig(guild);
-  const { logChannel } = await ensureLogChannel(guild);
   const todayKey = getLocalDateParts(normalizedTz).dateKey;
+  const initialLastRunDate = existingConfig.lastRunDate ?? todayKey;
+  const { logChannel } = await ensureLogChannel(guild, {
+    timezone: normalizedTz,
+    locale,
+    lastRunDate: initialLastRunDate,
+  });
   const updated = await setGuildConfig(guild, {
     timezone: normalizedTz,
     locale,
-    lastRunDate: existingConfig.lastRunDate ?? todayKey,
+    lastRunDate: initialLastRunDate,
   });
 
   const topic = formatConfigTopic(updated.timezone, updated.locale);
