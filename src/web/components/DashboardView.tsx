@@ -5,6 +5,7 @@ import {
   CalendarDays,
   Check,
   ChevronRight,
+  Clock,
   Copy,
   Download,
   ExternalLink,
@@ -76,6 +77,8 @@ interface GuildEventItem {
   month: number;
   value: string;
   boostWarning: string | null;
+  syncPending?: boolean;
+  syncAt?: number | null;
 }
 
 interface GuildDetail {
@@ -96,16 +99,26 @@ interface GuildDetail {
     restoreRoleName: string | null;
     topic: string;
     localTime: string;
+    syncPending?: boolean;
+    syncAt?: number | null;
   };
   botPermissionsOk: boolean;
   botPermissionsError: string | null;
   botCanManageRoles: boolean;
+  queue?: {
+    pendingCount: number;
+    deferredCount: number;
+    nextSyncAt: number | null;
+  };
   events: GuildEventItem[];
   importSummary?: {
     created: number;
     updated: number;
+    unchanged?: number;
+    deferred?: number;
     configUpdated: number;
     skipped: number;
+    nextSyncAt?: number | null;
   };
   restoreSummary?: {
     action: 'enabled' | 'disabled' | 'synced';
@@ -113,6 +126,13 @@ interface GuildDetail {
     createdRole: boolean;
   };
 }
+
+type GuildMutationResponse = GuildDetail & {
+  error?: string;
+  deferred?: boolean;
+  unchanged?: boolean;
+  syncAt?: number | null;
+};
 
 type ServerWorkspaceTab = 'events' | 'bot';
 type GuildFilterMode = 'all' | 'configured' | 'unconfigured';
@@ -136,6 +156,17 @@ function getTodayDayMonth(timezone?: string): { day: number; month: number } {
     }
   }
   return { day: now.getDate(), month: now.getMonth() + 1 };
+}
+
+function formatSyncAtHint(syncAt: number | null | undefined, isFr: boolean): string | null {
+  if (!syncAt || !Number.isFinite(syncAt)) return null;
+  const diffMs = Math.max(0, syncAt - Date.now());
+  const diffMin = Math.max(1, Math.ceil(diffMs / 60_000));
+  const timeStr = new Date(syncAt).toLocaleTimeString(isFr ? 'fr-FR' : 'en-US', {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+  return isFr ? `~${diffMin} min (${timeStr})` : `~${diffMin} min (${timeStr})`;
 }
 
 export function DashboardView({ locale }: DashboardViewProps) {
@@ -584,7 +615,7 @@ export function DashboardView({ locale }: DashboardViewProps) {
           body: JSON.stringify(updates),
         }
       );
-      const data = (await res.json().catch(() => null)) as (GuildDetail & { error?: string }) | null;
+      const data = (await res.json().catch(() => null)) as GuildMutationResponse | null;
       if (!res.ok || !data) {
         const errText =
           data?.error ||
@@ -655,9 +686,14 @@ export function DashboardView({ locale }: DashboardViewProps) {
       }
 
       if (updates.timezone !== undefined) {
-        const okText = isFr
-          ? `Fuseau horaire enregistré : ${data.config.timezone} (heure locale : ${data.config.localTime}).`
-          : `Timezone saved: ${data.config.timezone} (local time: ${data.config.localTime}).`;
+        const syncHint = formatSyncAtHint(data.syncAt ?? data.config.syncAt, isFr);
+        const okText = data.deferred
+          ? isFr
+            ? `Fuseau horaire enregistré : ${data.config.timezone} (${data.config.localTime}). File d'attente intelligente : synchronisation Discord prévue ${syncHint ? `dans ${syncHint}` : 'sous peu'} pour éviter le spam.`
+            : `Timezone saved: ${data.config.timezone} (${data.config.localTime}). Smart queue: Discord sync scheduled ${syncHint ? `in ${syncHint}` : 'shortly'} to avoid rate limits.`
+          : isFr
+            ? `Fuseau horaire enregistré : ${data.config.timezone} (heure locale : ${data.config.localTime}).`
+            : `Timezone saved: ${data.config.timezone} (local time: ${data.config.localTime}).`;
         setBannerMsg({ kind: 'ok', text: okText });
         setBotConfigFeedback({ kind: 'ok', text: okText });
         return;
@@ -665,9 +701,14 @@ export function DashboardView({ locale }: DashboardViewProps) {
 
       if (updates.locale !== undefined) {
         const langName = data.config.locale === 'fr' ? 'Français' : 'English';
-        const okText = isFr
-          ? `Langue du bot mise à jour : ${langName}.`
-          : `Bot language updated: ${langName}.`;
+        const syncHint = formatSyncAtHint(data.syncAt ?? data.config.syncAt, isFr);
+        const okText = data.deferred
+          ? isFr
+            ? `Langue du bot enregistrée : ${langName}. File d'attente intelligente : synchronisation Discord prévue ${syncHint ? `dans ${syncHint}` : 'sous peu'} pour éviter le spam.`
+            : `Bot language saved: ${langName}. Smart queue: Discord sync scheduled ${syncHint ? `in ${syncHint}` : 'shortly'} to avoid rate limits.`
+          : isFr
+            ? `Langue du bot mise à jour : ${langName}.`
+            : `Bot language updated: ${langName}.`;
         setBannerMsg({ kind: 'ok', text: okText });
         setBotConfigFeedback({ kind: 'ok', text: okText });
         return;
@@ -793,18 +834,27 @@ export function DashboardView({ locale }: DashboardViewProps) {
           value: cleanVal,
         }),
       });
-      const data = (await res.json().catch(() => null)) as (GuildDetail & { error?: string }) | null;
+      const data = (await res.json().catch(() => null)) as GuildMutationResponse | null;
       if (!res.ok || !data) {
         setFormError(data?.error || 'Failed to save event');
         return;
       }
       setDetail(data);
       setFormOpen(false);
+      const syncHint = formatSyncAtHint(data.syncAt, isFr);
       setBannerMsg({
         kind: 'ok',
-        text: isFr
-          ? `Salon #${previewChannelName} enregistré sur Discord.`
-          : `Channel #${previewChannelName} saved on Discord.`,
+        text: data.unchanged
+          ? isFr
+            ? `Salon #${previewChannelName} déjà à jour (aucun appel Discord nécessaire).`
+            : `Channel #${previewChannelName} is already up to date (no Discord call needed).`
+          : data.deferred
+            ? isFr
+              ? `Salon #${previewChannelName} enregistré dans la file d'attente intelligente. Synchronisation Discord prévue ${syncHint ? `dans ${syncHint}` : 'sous peu'} pour éviter le spam.`
+              : `Channel #${previewChannelName} saved in the smart queue. Discord sync scheduled ${syncHint ? `in ${syncHint}` : 'shortly'} to avoid rate limits.`
+            : isFr
+              ? `Salon #${previewChannelName} enregistré sur Discord.`
+              : `Channel #${previewChannelName} saved on Discord.`,
       });
     } catch {
       setFormError(
@@ -911,11 +961,36 @@ export function DashboardView({ locale }: DashboardViewProps) {
       );
       if (data.importSummary) {
         const s = data.importSummary;
+        const unchangedCount = s.unchanged ?? 0;
+        const deferredCount = s.deferred ?? 0;
+        const syncHint = formatSyncAtHint(s.nextSyncAt, isFr);
+        const partsFr = [
+          `${s.created} créé(s)`,
+          `${s.updated} mis à jour`,
+          `${s.configUpdated} config`,
+          ...(unchangedCount > 0 ? [`${unchangedCount} inchangé(s)`] : []),
+          ...(deferredCount > 0
+            ? [
+                `${deferredCount} en file d'attente intelligente${syncHint ? ` (${syncHint})` : ''}`,
+              ]
+            : []),
+          `${s.skipped} ignoré(s)`,
+        ];
+        const partsEn = [
+          `${s.created} created`,
+          `${s.updated} updated`,
+          `${s.configUpdated} config`,
+          ...(unchangedCount > 0 ? [`${unchangedCount} unchanged`] : []),
+          ...(deferredCount > 0
+            ? [`${deferredCount} in smart queue${syncHint ? ` (${syncHint})` : ''}`]
+            : []),
+          `${s.skipped} skipped`,
+        ];
         setBannerMsg({
           kind: 'ok',
           text: isFr
-            ? `Importation Discord terminée : ${s.created} créé(s), ${s.updated} mis à jour, ${s.configUpdated} config mise à jour, ${s.skipped} ignoré(s).`
-            : `Discord import complete: ${s.created} created, ${s.updated} updated, ${s.configUpdated} config updated, ${s.skipped} skipped.`,
+            ? `Importation Discord terminée : ${partsFr.join(', ')}.`
+            : `Discord import complete: ${partsEn.join(', ')}.`,
         });
       }
     } catch {
@@ -2077,11 +2152,22 @@ export function DashboardView({ locale }: DashboardViewProps) {
             </div>
 
             <div className="pt-4 border-t border-white/[0.08] flex items-center justify-between gap-3">
-              <div className="min-w-0 flex items-center gap-2 text-xs text-[#b9bbbe]">
+              <div className="min-w-0 flex items-center flex-wrap gap-2 text-xs text-[#b9bbbe]">
                 <span className="shrink-0">#log-logoto :</span>
-                <code className="truncate font-mono text-[#a3ab72] bg-[#1e1f22] px-2.5 py-1 rounded">
+                <code className="truncate max-w-full font-mono text-[#a3ab72] bg-[#1e1f22] px-2.5 py-1 rounded">
                   {detail.config.topic}
                 </code>
+                {detail.config.syncPending && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#f0b232]/15 text-[#f0b232] text-[11px] font-medium whitespace-nowrap">
+                    <Clock className="w-3 h-3 shrink-0" aria-hidden="true" />
+                    <span>
+                      {isFr ? "File d'attente" : 'Queued'}
+                      {formatSyncAtHint(detail.config.syncAt, isFr)
+                        ? ` · ${formatSyncAtHint(detail.config.syncAt, isFr)}`
+                        : ''}
+                    </span>
+                  </span>
+                )}
               </div>
               <button
                 type="button"
@@ -2665,6 +2751,17 @@ export function DashboardView({ locale }: DashboardViewProps) {
                                 {ev.day} {getMonthLabel(locale, ev.month)}
                               </span>
                             </div>
+                            {ev.syncPending && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#f0b232]/15 text-[#f0b232] text-[11px] font-medium">
+                                <Clock className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                <span>
+                                  {isFr ? 'En attente Discord' : 'Queued for Discord'}
+                                  {formatSyncAtHint(ev.syncAt, isFr)
+                                    ? ` · ${formatSyncAtHint(ev.syncAt, isFr)}`
+                                    : ''}
+                                </span>
+                              </span>
+                            )}
                             <p className="text-xs font-medium text-[#F2F3F5]">
                               {getEventTypeLabel(locale, ev.type)}
                             </p>
@@ -2764,7 +2861,20 @@ export function DashboardView({ locale }: DashboardViewProps) {
                               )}
                             </td>
                             <td className="py-3 px-4 font-mono text-xs font-semibold text-[#a3ab72] whitespace-nowrap">
-                              #{ev.channelName}
+                              <div className="flex flex-col items-start gap-1">
+                                <span>#{ev.channelName}</span>
+                                {ev.syncPending && (
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#f0b232]/15 text-[#f0b232] font-sans text-[11px] font-medium">
+                                    <Clock className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                    <span>
+                                      {isFr ? 'En file' : 'Queued'}
+                                      {formatSyncAtHint(ev.syncAt, isFr)
+                                        ? ` · ${formatSyncAtHint(ev.syncAt, isFr)}`
+                                        : ''}
+                                    </span>
+                                  </span>
+                                )}
+                              </div>
                             </td>
                             <td className="py-3 px-4 text-[#F2F3F5]/90 whitespace-nowrap">
                               {getEventTypeLabel(locale, ev.type)}

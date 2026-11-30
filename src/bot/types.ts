@@ -15,6 +15,8 @@ export interface GuildConfig {
   restoreRoleEnabled: boolean;
   restoreRoleId?: string | null;
   restoreRoleName?: string | null;
+  syncPending?: boolean;
+  syncAt?: number | null;
 }
 
 export interface LocalDateParts {
@@ -35,6 +37,8 @@ export interface EventChannelParts {
 export interface EventRecord extends EventChannelParts {
   channel: TextChannel;
   value: string;
+  syncPending?: boolean;
+  syncAt?: number | null;
 }
 
 export interface UpsertEventInput {
@@ -47,4 +51,7 @@ export interface UpsertEventInput {
 export interface UpsertEventResult {
   channel: TextChannel;
   created: boolean;
+  deferred?: boolean;
+  unchanged?: boolean;
+  syncAt?: number | null;
 }

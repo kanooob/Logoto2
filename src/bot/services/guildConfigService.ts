@@ -12,6 +12,12 @@ import {
 } from 'discord.js';
 import { normalizeLocale } from '../i18n/index.js';
 import type { GuildConfig, LocalDateParts, SupportedLocale } from '../types.js';
+import {
+  enqueueDiscordTask,
+  getPendingChannelMeta,
+  scheduleChannelMetaEdit,
+  type QueuePriority,
+} from './discordQueueService.js';
 
 export const CATEGORY_NAME = 'Logoto';
 export const LOG_CHANNEL_NAME = 'log-logoto';
@@ -33,150 +39,30 @@ interface VerifiedGuildState {
   pendingTopic?: string;
 }
 
-const TOPIC_RATE_WINDOW_MS = 10 * 60_000 + 5_000;
-const MAX_TOPIC_EDITS_PER_WINDOW = 2;
-const TOPIC_SYNC_TIMEOUT_MS = 3_000;
-
 const verifiedGuildCache = new Map<string, VerifiedGuildState>();
 const lastTamperedWarnByGuild = new Map<string, string>();
-const topicEditHistory = new Map<string, number[]>();
-const inFlightTopicEdits = new Set<string>();
-const pendingTopicSyncs = new Map<
-  string,
-  { guild: Guild; channel: TextChannel; topic: string; reason: string; timer?: NodeJS.Timeout }
->();
-
-function pruneTopicHistory(channelId: string, now: number): number[] {
-  const cutoff = now - TOPIC_RATE_WINDOW_MS;
-  const kept = (topicEditHistory.get(channelId) ?? []).filter((ts) => ts > cutoff);
-  if (kept.length > 0) {
-    topicEditHistory.set(channelId, kept);
-  } else {
-    topicEditHistory.delete(channelId);
-  }
-  return kept;
-}
-
-function schedulePendingTopicFlush(channelId: string, delayMs: number): void {
-  const entry = pendingTopicSyncs.get(channelId);
-  if (!entry) return;
-  if (entry.timer) {
-    clearTimeout(entry.timer);
-  }
-  entry.timer = setTimeout(() => {
-    const latest = pendingTopicSyncs.get(channelId);
-    if (!latest) return;
-    latest.timer = undefined;
-    void persistChannelTopic(latest.guild, latest.channel, latest.topic, latest.reason).catch((err) => {
-      console.warn(
-        `[Logoto] Deferred topic sync failed on ${latest.guild.id}/${latest.channel.id}:`,
-        err
-      );
-    });
-  }, Math.max(250, delayMs));
-  entry.timer.unref?.();
-}
 
 async function persistChannelTopic(
   guild: Guild,
   channel: TextChannel,
   topic: string,
-  reason: string
-): Promise<{ synced: boolean; deferred: boolean }> {
-  const existingPending = pendingTopicSyncs.get(channel.id);
-
-  if (channel.topic === topic && !inFlightTopicEdits.has(channel.id)) {
-    if (existingPending?.timer) {
-      clearTimeout(existingPending.timer);
-    }
-    pendingTopicSyncs.delete(channel.id);
-    const cached = verifiedGuildCache.get(guild.id);
-    if (cached?.pendingTopic === topic) {
-      cached.pendingTopic = undefined;
-    }
-    return { synced: true, deferred: false };
-  }
-
-  const now = Date.now();
-  const recent = pruneTopicHistory(channel.id, now);
-
-  if (inFlightTopicEdits.has(channel.id) || recent.length >= MAX_TOPIC_EDITS_PER_WINDOW) {
-    pendingTopicSyncs.set(channel.id, {
-      guild,
-      channel,
-      topic,
-      reason,
-      timer: existingPending?.timer,
-    });
-    if (!inFlightTopicEdits.has(channel.id) && !existingPending?.timer) {
-      const oldest = recent[0] ?? now;
-      const waitMs = Math.max(5_000, oldest + TOPIC_RATE_WINDOW_MS - now);
-      schedulePendingTopicFlush(channel.id, waitMs);
-    }
-    return { synced: false, deferred: true };
-  }
-
-  if (existingPending?.timer) {
-    clearTimeout(existingPending.timer);
-  }
-  pendingTopicSyncs.delete(channel.id);
-
-  recent.push(now);
-  topicEditHistory.set(channel.id, recent);
-  inFlightTopicEdits.add(channel.id);
-
-  let timedOut = false;
-  const editPromise = channel.setTopic(topic, reason);
-
-  const completion = editPromise
-    .then(() => {
+  reason: string,
+  priority: QueuePriority = 'high'
+): Promise<{ synced: boolean; deferred: boolean; executeAt: number | null }> {
+  const result = await scheduleChannelMetaEdit({
+    guild,
+    channel,
+    topic,
+    reason,
+    priority,
+    onSynced: (applied) => {
       const cached = verifiedGuildCache.get(guild.id);
-      if (cached?.pendingTopic === topic) {
+      if (cached?.pendingTopic === applied.topic) {
         cached.pendingTopic = undefined;
       }
-    })
-    .catch((err) => {
-      if (timedOut) {
-        console.warn(
-          `[Logoto] Background topic update failed on ${guild.id}/${channel.id}:`,
-          err
-        );
-        return;
-      }
-      throw err;
-    })
-    .finally(() => {
-      inFlightTopicEdits.delete(channel.id);
-      const queued = pendingTopicSyncs.get(channel.id);
-      if (queued) {
-        const latestNow = Date.now();
-        const latestRecent = pruneTopicHistory(channel.id, latestNow);
-        if (latestRecent.length >= MAX_TOPIC_EDITS_PER_WINDOW) {
-          const oldest = latestRecent[0] ?? latestNow;
-          schedulePendingTopicFlush(
-            channel.id,
-            Math.max(5_000, oldest + TOPIC_RATE_WINDOW_MS - latestNow)
-          );
-        } else {
-          schedulePendingTopicFlush(channel.id, 250);
-        }
-      }
-    });
-
-  const raceResult = await Promise.race([
-    completion.then(() => 'done' as const),
-    new Promise<'timeout'>((resolve) => {
-      const timer = setTimeout(() => resolve('timeout'), TOPIC_SYNC_TIMEOUT_MS);
-      timer.unref?.();
-    }),
-  ]);
-
-  if (raceResult === 'timeout') {
-    timedOut = true;
-    return { synced: false, deferred: true };
-  }
-
-  return { synced: true, deferred: false };
+    },
+  });
+  return { synced: result.synced, deferred: result.deferred, executeAt: result.executeAt };
 }
 
 function getSigningSecret(): string | null {
@@ -671,35 +557,35 @@ export async function syncRestoreRoleOverwrites(guild: Guild, role: Role): Promi
   }
 
   const channelList = Array.from(channelsToSync.values());
-  const BATCH_SIZE = 4;
   let synced = 0;
 
-  for (let i = 0; i < channelList.length; i += BATCH_SIZE) {
-    const batch = channelList.slice(i, i + BATCH_SIZE);
-    const results = await Promise.all(
-      batch.map(async (ch): Promise<boolean> => {
-        const needsRestore = needsBotOverwriteUpdate(ch, role.id, botAllowFlags);
-        const needsBotRole = Boolean(
-          botRoleId && needsBotOverwriteUpdate(ch, botRoleId, botAllowFlags)
-        );
-        const needsBotId = Boolean(botId && needsBotOverwriteUpdate(ch, botId, botAllowFlags));
+  for (const ch of channelList) {
+    const needsRestore = needsBotOverwriteUpdate(ch, role.id, botAllowFlags);
+    const needsBotRole = Boolean(
+      botRoleId && needsBotOverwriteUpdate(ch, botRoleId, botAllowFlags)
+    );
+    const needsBotId = Boolean(botId && needsBotOverwriteUpdate(ch, botId, botAllowFlags));
 
-        if (!needsRestore && !needsBotRole && !needsBotId) {
-          return true;
-        }
+    if (!needsRestore && !needsBotRole && !needsBotId) {
+      synced += 1;
+      continue;
+    }
 
+    const ok = await enqueueDiscordTask({
+      guildId: guild.id,
+      priority: 'low',
+      coalesceKey: `restore-overwrites:${guild.id}:${ch.id}`,
+      run: async () => {
         try {
-          const ops: Promise<unknown>[] = [];
           if (needsRestore) {
-            ops.push(ch.permissionOverwrites.edit(role.id, botPermsPatch));
+            await ch.permissionOverwrites.edit(role.id, botPermsPatch);
           }
           if (needsBotRole && botRoleId) {
-            ops.push(ch.permissionOverwrites.edit(botRoleId, botPermsPatch).catch(() => {}));
+            await ch.permissionOverwrites.edit(botRoleId, botPermsPatch).catch(() => {});
           }
           if (needsBotId && botId) {
-            ops.push(ch.permissionOverwrites.edit(botId, botPermsPatch).catch(() => {}));
+            await ch.permissionOverwrites.edit(botId, botPermsPatch).catch(() => {});
           }
-          await Promise.all(ops);
           return true;
         } catch (err) {
           console.warn(
@@ -708,12 +594,10 @@ export async function syncRestoreRoleOverwrites(guild: Guild, role: Role): Promi
           );
           return !needsRestore;
         }
-      })
-    );
+      },
+    });
 
-    for (const ok of results) {
-      if (ok) synced += 1;
-    }
+    if (ok) synced += 1;
   }
 
   return synced;
@@ -893,12 +777,9 @@ export async function getGuildConfig(guild: Guild): Promise<GuildConfig> {
   }
 
   const cached = verifiedGuildCache.get(guild.id);
+  const pendingMeta = getPendingChannelMeta(logChannel.id);
   if (cached?.pendingTopic) {
-    if (
-      logChannel.topic === cached.pendingTopic &&
-      !inFlightTopicEdits.has(logChannel.id) &&
-      !pendingTopicSyncs.has(logChannel.id)
-    ) {
+    if (logChannel.topic === cached.pendingTopic && !pendingMeta) {
       cached.pendingTopic = undefined;
     } else {
       return {
@@ -910,6 +791,8 @@ export async function getGuildConfig(guild: Guild): Promise<GuildConfig> {
         restoreRoleEnabled: botHasRestoreRole,
         restoreRoleId: restoreRole?.id ?? null,
         restoreRoleName: restoreRole?.name ?? null,
+        syncPending: Boolean(pendingMeta),
+        syncAt: pendingMeta?.executeAt ?? null,
       };
     }
   }
@@ -938,6 +821,8 @@ export async function getGuildConfig(guild: Guild): Promise<GuildConfig> {
       restoreRoleEnabled: botHasRestoreRole,
       restoreRoleId: restoreRole?.id ?? null,
       restoreRoleName: restoreRole?.name ?? null,
+      syncPending: Boolean(pendingMeta),
+      syncAt: pendingMeta?.executeAt ?? null,
     };
   }
 
@@ -963,23 +848,25 @@ export async function getGuildConfig(guild: Guild): Promise<GuildConfig> {
     restoreRoleEnabled,
     restoreRoleId: restoreRole?.id ?? null,
     restoreRoleName: restoreRole?.name ?? null,
+    syncPending: Boolean(pendingMeta),
+    syncAt: pendingMeta?.executeAt ?? null,
   };
 }
 
 export async function setGuildConfig(
   guild: Guild,
-  updates: { timezone?: string; locale?: string; lastRunDate?: string; restoreRole?: boolean }
+  updates: { timezone?: string; locale?: string; lastRunDate?: string; restoreRole?: boolean },
+  options?: { priority?: QueuePriority }
 ): Promise<GuildConfig> {
   const { category, logChannel } = await ensureLogChannel(guild);
   const parsed = parseConfigFromTopic(logChannel.topic, guild.id);
   const cached = verifiedGuildCache.get(guild.id);
   const secretConfigured = Boolean(getSigningSecret());
+  const pendingMetaBefore = getPendingChannelMeta(logChannel.id);
 
   const hasPendingInMemory = Boolean(
     cached?.pendingTopic &&
-      (logChannel.topic !== cached.pendingTopic ||
-        inFlightTopicEdits.has(logChannel.id) ||
-        pendingTopicSyncs.has(logChannel.id))
+      (logChannel.topic !== cached.pendingTopic || pendingMetaBefore)
   );
 
   const base =
@@ -1027,9 +914,20 @@ export async function setGuildConfig(
     pendingTopic: logChannel.topic !== topic ? topic : undefined,
   });
 
-  if (logChannel.topic !== topic || inFlightTopicEdits.has(logChannel.id) || pendingTopicSyncs.has(logChannel.id)) {
+  let syncPending = false;
+  let syncAt: number | null = null;
+
+  if (logChannel.topic !== topic || pendingMetaBefore) {
     try {
-      await persistChannelTopic(guild, logChannel, topic, 'Logoto configuration update');
+      const topicRes = await persistChannelTopic(
+        guild,
+        logChannel,
+        topic,
+        'Logoto configuration update',
+        options?.priority ?? 'high'
+      );
+      syncPending = topicRes.deferred;
+      syncAt = topicRes.executeAt;
     } catch (err) {
       const currentCached = verifiedGuildCache.get(guild.id);
       if (currentCached?.pendingTopic === topic) {
@@ -1053,6 +951,8 @@ export async function setGuildConfig(
     restoreRoleEnabled: botHasRestoreRole,
     restoreRoleId: restoreRoleObj?.id ?? null,
     restoreRoleName: restoreRoleObj?.name ?? null,
+    syncPending,
+    syncAt,
   };
 }
 
@@ -1080,7 +980,13 @@ export async function markGuildLastRunDate(
       signed: Boolean(getSigningSecret()),
       pendingTopic: config.logChannel.topic !== topic ? topic : undefined,
     });
-    await persistChannelTopic(guild, config.logChannel, topic, 'Logoto daily schedule checkpoint');
+    await persistChannelTopic(
+      guild,
+      config.logChannel,
+      topic,
+      'Logoto daily schedule checkpoint',
+      'low'
+    );
   } catch (err) {
     console.warn(`[Logoto] Could not persist lastRunDate on ${guild.id}:`, err);
   }
@@ -1151,7 +1057,14 @@ export async function sendLogEmbed(guild: Guild, embed: EmbedBuilder): Promise<v
   try {
     const config = await getGuildConfig(guild);
     if (!config.logChannel) return;
-    await config.logChannel.send({ embeds: [embed] });
+    const logChannel = config.logChannel;
+    await enqueueDiscordTask({
+      guildId: guild.id,
+      priority: 'low',
+      run: async () => {
+        await logChannel.send({ embeds: [embed] });
+      },
+    });
   } catch (err) {
     console.warn(`[Logoto] Unable to send log embed in guild ${guild.id}:`, err);
   }

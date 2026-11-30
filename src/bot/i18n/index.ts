@@ -187,6 +187,7 @@ const MESSAGES = {
     eventSavedTitle: "Événement enregistré",
     eventSavedCreated: "Le salon {channel} (`{channelName}`) a été créé avec la valeur :\n`{value}`",
     eventSavedUpdated: "Le salon {channel} (`{channelName}`) a été mis à jour avec la valeur :\n`{value}`",
+    eventSavedDeferredNote: "⏳ File d'attente intelligente (anti-spam Discord) : ce changement sera synchronisé sur Discord {when}.",
 
     // Export / Import
     exportTitle: "Exportation des données Logoto",
@@ -204,6 +205,8 @@ const MESSAGES = {
     importResultDesc:
       "**Salons créés** : `{created}`\n" +
       "**Salons combinés / mis à jour** : `{updated}`\n" +
+      "**Déjà à jour (ignorés sans appel Discord)** : `{unchanged}`\n" +
+      "**En attente anti-spam Discord** : `{deferred}`\n" +
       "**Configuration `log-logoto` mise à jour** : `{configUpdated}`\n" +
       "**Lignes ignorées / invalides** : `{skipped}`",
 
@@ -278,6 +281,8 @@ const MESSAGES = {
     logAppliedTypeLogo: "Logo",
     logAppliedTypeBanner: "Bannière",
     logAppliedTypeSplash: "Image d'invitation",
+    logQueuedTitle: "Déclenchement en file d'attente intelligente",
+    logQueuedDesc: "Pour éviter le spam Discord, les changements suivants seront appliqués automatiquement {when} :\n{items}",
     logErrorTitle: "Échec de la modification : `{channelName}`",
     logErrorDesc: "Impossible d'appliquer `{type}` (`{value}`) :\n```{error}```",
     logErrorBoostHint: "Vérifiez que le serveur dispose du niveau de boost requis, que le bot a la permission `Gérer le serveur` et que l'URL de l'image est accessible.",
@@ -395,6 +400,7 @@ const MESSAGES = {
     eventSavedTitle: "Event saved",
     eventSavedCreated: "Channel {channel} (`{channelName}`) has been created with value:\n`{value}`",
     eventSavedUpdated: "Channel {channel} (`{channelName}`) has been updated with value:\n`{value}`",
+    eventSavedDeferredNote: "⏳ Smart queue (Discord anti-spam): this change will sync to Discord {when}.",
 
     // Export / Import
     exportTitle: "Logoto Data Export",
@@ -412,6 +418,8 @@ const MESSAGES = {
     importResultDesc:
       "**Channels created**: `{created}`\n" +
       "**Channels combined / updated**: `{updated}`\n" +
+      "**Already up to date (skipped without Discord call)**: `{unchanged}`\n" +
+      "**Queued for Discord anti-spam**: `{deferred}`\n" +
       "**`log-logoto` config updated**: `{configUpdated}`\n" +
       "**Skipped / invalid lines**: `{skipped}`",
 
@@ -486,6 +494,8 @@ const MESSAGES = {
     logAppliedTypeLogo: "Logo",
     logAppliedTypeBanner: "Banner",
     logAppliedTypeSplash: "Invite image",
+    logQueuedTitle: "Trigger queued (smart anti-spam)",
+    logQueuedDesc: "To avoid Discord rate limits, the following updates will be applied automatically {when}:\n{items}",
     logErrorTitle: "Update Failed: `{channelName}`",
     logErrorDesc: "Could not apply `{type}` (`{value}`):\n```{error}```",
     logErrorBoostHint: "Check that the server has the required boost tier, the bot has `Manage Server` permission, and the image URL is reachable.",

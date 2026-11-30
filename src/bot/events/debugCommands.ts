@@ -461,12 +461,21 @@ export async function handleOwnerPanelInteraction(
     if (cid === 'owner:force_all') {
       await interaction.deferUpdate();
       const result = await processDailyEvents(client, { force: true });
+      const lines = [
+        `**Serveurs vérifiés** : \`${result.checkedGuilds}\``,
+        `**Événements traités** : \`${result.queuedEvents}\``,
+        `**Appliqués immédiatement** : \`${result.appliedEvents}\``,
+      ];
+      if (result.deferredGuilds > 0) {
+        const unix = result.nextSyncAt ? Math.floor(result.nextSyncAt / 1000) : null;
+        lines.push(
+          `**File d'attente anti-spam** : \`${result.deferredGuilds}\` serveur(s)${unix ? ` (<t:${unix}:R>)` : ''}`
+        );
+      }
       const embed = new EmbedBuilder()
         .setColor(PRIMARY_COLOR)
         .setTitle('⚡ Exécution forcée terminée (tous les serveurs)')
-        .setDescription(
-          `**Serveurs vérifiés** : \`${result.checkedGuilds}\`\n**Événements traités** : \`${result.queuedEvents}\``
-        )
+        .setDescription(lines.join('\n'))
         .setTimestamp();
       await interaction.editReply({
         embeds: [embed],
@@ -495,12 +504,21 @@ export async function handleOwnerPanelInteraction(
       }
       await interaction.deferUpdate();
       const result = await processDailyEvents(client, { force: true, guildId });
+      const lines = [
+        `**Serveur vérifié** : \`${result.checkedGuilds}\``,
+        `**Événements traités** : \`${result.queuedEvents}\``,
+        `**Appliqués immédiatement** : \`${result.appliedEvents}\``,
+      ];
+      if (result.deferredGuilds > 0) {
+        const unix = result.nextSyncAt ? Math.floor(result.nextSyncAt / 1000) : null;
+        lines.push(
+          `**File d'attente intelligente (anti-spam)** : en attente${unix ? ` (<t:${unix}:R>)` : ''}`
+        );
+      }
       const embed = new EmbedBuilder()
         .setColor(PRIMARY_COLOR)
         .setTitle(`⚡ Exécution forcée — ${guild.name}`)
-        .setDescription(
-          `**Serveur vérifié** : \`${result.checkedGuilds}\`\n**Événements traités** : \`${result.queuedEvents}\``
-        )
+        .setDescription(lines.join('\n'))
         .setTimestamp();
       await interaction.editReply({
         embeds: [embed],

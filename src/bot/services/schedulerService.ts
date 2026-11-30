@@ -3,13 +3,21 @@ import { getEventTypeLabel, t } from '../i18n/index.js';
 import { PRIMARY_COLOR, type EventRecord, type EventType, type GuildConfig, type SupportedLocale } from '../types.js';
 import { formatLocalDateDisplay, isSafeImageUrl, isValidServerName } from '../utils/validators.js';
 import { buildEventChannelName, listEvents } from './eventService.js';
+import {
+  drainDiscordQueue,
+  hasPendingGuildVisual,
+  scheduleGuildVisualTrigger,
+  stopDiscordQueue,
+  type GuildVisualItem,
+  type GuildVisualOutcome,
+} from './discordQueueService.js';
 import { getGuildConfig, getLocalDateParts, markGuildLastRunDate, sendLogEmbed } from './guildConfigService.js';
 
 export const SCHEDULER_INTERVAL_MS = 60_000;
 const HEALTH_REPORT_INTERVAL_MS = 180_000;
-const QUEUE_STEP_DELAY_MS = 1_500;
 const MAX_TRANSIENT_RETRIES = 3;
 const RETRY_BASE_DELAY_MS = 5 * 60_000;
+const ATTACHMENT_REFRESH_CACHE_TTL_MS = 10 * 60_000;
 
 const APPLIED_DISPLAY_ORDER: Record<EventType, number> = {
   n: 0,
@@ -23,28 +31,14 @@ export const botStartedAtUnix = Math.floor(Date.now() / 1000);
 
 const inFlightGuilds = new Set<string>();
 const retryStateByGuild = new Map<string, { dateKey: string; attempts: number; nextRetryAt: number }>();
+const pendingAutoDateKeyByGuild = new Map<string, string>();
+const refreshedAttachmentCache = new Map<string, { url: string; expiresAt: number }>();
+const inFlightAttachmentRefreshes = new Map<string, Promise<string>>();
 
 let intervalHandle: NodeJS.Timeout | null = null;
-let queueChain: Promise<void> = Promise.resolve();
 let cycleInProgress = false;
 let lastHealthReportAt = 0;
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function enqueueTask(task: () => Promise<void>): Promise<void> {
-  const next = queueChain.then(async () => {
-    try {
-      await task();
-    } catch (err) {
-      console.error('[Logoto] Queued scheduler task error:', err);
-    }
-    await sleep(QUEUE_STEP_DELAY_MS);
-  });
-  queueChain = next.catch(() => {});
-  return next;
-}
+let lastPresenceText = '';
 
 function getAppliedLineLabel(locale: SupportedLocale, type: EventType): string {
   switch (type) {
@@ -68,10 +62,14 @@ export function updateBotPresence(client: Client): void {
       memberCount += guild.memberCount ?? 0;
     }
 
+    const presenceText = `${memberCount} members, ${guildCount} servers`;
+    if (presenceText === lastPresenceText) return;
+    lastPresenceText = presenceText;
+
     client.user.setPresence({
       activities: [
         {
-          name: `${memberCount} members, ${guildCount} servers`,
+          name: presenceText,
           type: ActivityType.Watching,
         },
       ],
@@ -117,173 +115,296 @@ async function refreshDiscordAttachmentUrlIfNeeded(rawUrl: string): Promise<stri
     return rawUrl;
   }
 
+  // Skip API refresh if Discord attachment signature still has >15 minutes before expiry
+  const exHex = parsed.searchParams.get('ex');
+  if (exHex && /^[0-9a-f]+$/i.test(exHex)) {
+    const exMs = parseInt(exHex, 16) * 1000;
+    if (Number.isFinite(exMs) && exMs > Date.now() + 15 * 60_000) {
+      return rawUrl;
+    }
+  }
+
+  const cached = refreshedAttachmentCache.get(rawUrl);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.url;
+  }
+
   const token = process.env.TOKEN?.trim();
   if (!token) {
     return rawUrl;
   }
 
-  try {
-    const res = await fetch('https://discord.com/api/v10/attachments/refresh-urls', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bot ${token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ attachment_urls: [rawUrl] }),
-    });
-    if (!res.ok) return rawUrl;
-    const data = (await res.json()) as {
-      refreshed_urls?: Array<{ original?: string; refreshed?: string }>;
-    };
-    const refreshed = data.refreshed_urls?.[0]?.refreshed;
-    if (typeof refreshed === 'string' && isSafeImageUrl(refreshed)) {
-      return refreshed;
-    }
-  } catch {
-    // Fallback to original URL
+  const inFlight = inFlightAttachmentRefreshes.get(rawUrl);
+  if (inFlight) {
+    return inFlight;
   }
-  return rawUrl;
+
+  const refreshPromise = (async () => {
+    try {
+      const res = await fetch('https://discord.com/api/v10/attachments/refresh-urls', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bot ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ attachment_urls: [rawUrl] }),
+      });
+      if (!res.ok) return rawUrl;
+      const data = (await res.json()) as {
+        refreshed_urls?: Array<{ original?: string; refreshed?: string }>;
+      };
+      const refreshed = data.refreshed_urls?.[0]?.refreshed;
+      if (typeof refreshed === 'string' && isSafeImageUrl(refreshed)) {
+        refreshedAttachmentCache.set(rawUrl, {
+          url: refreshed,
+          expiresAt: Date.now() + ATTACHMENT_REFRESH_CACHE_TTL_MS,
+        });
+        if (refreshedAttachmentCache.size > 500) {
+          const now = Date.now();
+          for (const [k, v] of refreshedAttachmentCache.entries()) {
+            if (v.expiresAt <= now) refreshedAttachmentCache.delete(k);
+          }
+        }
+        return refreshed;
+      }
+      return rawUrl;
+    } catch {
+      return rawUrl;
+    } finally {
+      inFlightAttachmentRefreshes.delete(rawUrl);
+    }
+  })();
+
+  inFlightAttachmentRefreshes.set(rawUrl, refreshPromise);
+  return refreshPromise;
 }
 
-async function applyEventToGuild(
+async function sendItemErrorEmbed(
   guild: Guild,
   config: GuildConfig,
-  event: EventRecord
-): Promise<{ ok: boolean; retryable?: boolean; error?: string }> {
-  const channelName = buildEventChannelName(event.type, event.day, event.month);
-  const typeLabel = getEventTypeLabel(config.locale, event.type);
-  const value = event.value.trim();
-  let nonRetryable = false;
+  item: { type: EventType; channelName: string; value: string },
+  errorMessage: string
+): Promise<void> {
+  const typeLabel = getEventTypeLabel(config.locale, item.type);
+  const errorEmbed = new EmbedBuilder()
+    .setColor(0xed4245)
+    .setTitle(t(config.locale, 'logErrorTitle', { channelName: item.channelName }))
+    .setDescription(
+      `${t(config.locale, 'logErrorDesc', {
+        type: typeLabel,
+        value: item.value || '—',
+        error: errorMessage.slice(0, 500),
+      })}\n\n${t(config.locale, 'logErrorBoostHint')}`
+    )
+    .setTimestamp();
 
-  try {
-    if (!value) {
-      nonRetryable = true;
-      throw new Error('Empty channel topic value');
-    }
+  await sendLogEmbed(guild, errorEmbed);
+}
 
-    const reason = `Logoto scheduled event (${channelName} @ ${config.timezone})`;
+async function finalizeScheduledGuildState(
+  guild: Guild,
+  config: GuildConfig,
+  dateKey: string,
+  appliedCount: number,
+  retryableErrors: number
+): Promise<void> {
+  if (appliedCount > 0 || retryableErrors === 0) {
+    lastTriggeredByGuild.set(guild.id, dateKey);
+    retryStateByGuild.delete(guild.id);
+    await markGuildLastRunDate(guild, config, dateKey);
+    return;
+  }
 
-    switch (event.type) {
-      case 'l': {
-        if (!isSafeImageUrl(value)) {
-          nonRetryable = true;
-          throw new Error('Invalid or unsafe HTTPS image URL for icon');
-        }
-        const imageUrl = await refreshDiscordAttachmentUrlIfNeeded(value);
-        await guild.setIcon(imageUrl, reason);
-        break;
-      }
-      case 'n': {
-        if (!isValidServerName(value)) {
-          nonRetryable = true;
-          throw new Error('Server name must be between 2 and 100 characters');
-        }
-        await guild.setName(value, reason);
-        break;
-      }
-      case 'b': {
-        if (!isSafeImageUrl(value)) {
-          nonRetryable = true;
-          throw new Error('Invalid or unsafe HTTPS image URL for banner');
-        }
-        const imageUrl = await refreshDiscordAttachmentUrlIfNeeded(value);
-        await guild.setBanner(imageUrl, reason);
-        break;
-      }
-      case 'i': {
-        if (!isSafeImageUrl(value)) {
-          nonRetryable = true;
-          throw new Error('Invalid or unsafe HTTPS image URL for invite splash');
-        }
-        const imageUrl = await refreshDiscordAttachmentUrlIfNeeded(value);
-        await guild.setSplash(imageUrl, reason);
-        break;
-      }
-    }
-
-    return { ok: true };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    const discordCode =
-      err && typeof err === 'object' && 'code' in err ? Number((err as { code: unknown }).code) : null;
-    if (discordCode === 50013 || discordCode === 50035 || discordCode === 50001) {
-      nonRetryable = true;
-    }
-
-    const errorEmbed = new EmbedBuilder()
-      .setColor(0xed4245)
-      .setTitle(t(config.locale, 'logErrorTitle', { channelName }))
-      .setDescription(
-        `${t(config.locale, 'logErrorDesc', {
-          type: typeLabel,
-          value: value || '—',
-          error: message.slice(0, 500),
-        })}\n\n${t(config.locale, 'logErrorBoostHint')}`
-      )
-      .setTimestamp();
-
-    await sendLogEmbed(guild, errorEmbed);
-    return { ok: false, retryable: !nonRetryable, error: message };
+  const prev = retryStateByGuild.get(guild.id);
+  const attempts = prev && prev.dateKey === dateKey ? prev.attempts + 1 : 1;
+  if (attempts >= MAX_TRANSIENT_RETRIES) {
+    lastTriggeredByGuild.set(guild.id, dateKey);
+    retryStateByGuild.delete(guild.id);
+    await markGuildLastRunDate(guild, config, dateKey);
+  } else {
+    retryStateByGuild.set(guild.id, {
+      dateKey,
+      attempts,
+      nextRetryAt: Date.now() + RETRY_BASE_DELAY_MS * attempts,
+    });
   }
 }
 
 async function applyGuildDailyEvents(
   guild: Guild,
   config: GuildConfig,
-  matching: EventRecord[]
-): Promise<{ appliedCount: number; retryableErrors: number }> {
-  const appliedEvents: EventRecord[] = [];
-  let retryableErrors = 0;
+  matching: EventRecord[],
+  options: { force: boolean; dateKey: string; initialDelayMs?: number }
+): Promise<{
+  appliedCount: number;
+  retryableErrors: number;
+  deferred: boolean;
+  executeAt: number | null;
+}> {
+  const validItems: GuildVisualItem[] = [];
 
-  for (let idx = 0; idx < matching.length; idx++) {
-    const event = matching[idx];
-    const result = await applyEventToGuild(guild, config, event);
-    if (result.ok) {
-      appliedEvents.push(event);
-    } else if (result.retryable) {
-      retryableErrors += 1;
+  for (const event of matching) {
+    const channelName = buildEventChannelName(event.type, event.day, event.month);
+    const value = event.value.trim();
+
+    if (!value) {
+      await sendItemErrorEmbed(guild, config, { type: event.type, channelName, value }, 'Empty channel topic value');
+      continue;
     }
-    if (idx < matching.length - 1) {
-      await sleep(QUEUE_STEP_DELAY_MS);
+
+    if (event.type === 'n') {
+      if (!isValidServerName(value)) {
+        await sendItemErrorEmbed(
+          guild,
+          config,
+          { type: event.type, channelName, value },
+          'Server name must be between 2 and 100 characters'
+        );
+        continue;
+      }
+    } else if (!isSafeImageUrl(value)) {
+      await sendItemErrorEmbed(
+        guild,
+        config,
+        { type: event.type, channelName, value },
+        'Invalid or unsafe HTTPS image URL'
+      );
+      continue;
     }
+
+    validItems.push({
+      type: event.type,
+      channelId: event.channel.id,
+      channelName,
+      value,
+      reason: `Logoto scheduled event (${channelName} @ ${config.timezone})`,
+    });
   }
 
-  if (appliedEvents.length > 0) {
-    const sortedApplied = [...appliedEvents].sort(
-      (a, b) => APPLIED_DISPLAY_ORDER[a.type] - APPLIED_DISPLAY_ORDER[b.type]
-    );
-
-    const lines = sortedApplied.map(
-      (ev) => `• ${getAppliedLineLabel(config.locale, ev.type)} - <#${ev.channel.id}>`
-    );
-
-    const dateFooter = formatLocalDateDisplay(config.timezone, config.locale);
-
-    const summaryEmbed = new EmbedBuilder()
-      .setColor(PRIMARY_COLOR)
-      .setTitle(t(config.locale, 'logAppliedTitle'))
-      .setDescription(lines.join('\n'))
-      .setFooter({ text: `${dateFooter} • ${config.timezone}` });
-
-    await sendLogEmbed(guild, summaryEmbed);
+  if (validItems.length === 0) {
+    if (!options.force) {
+      await finalizeScheduledGuildState(guild, config, options.dateKey, 0, 0);
+    }
+    return { appliedCount: 0, retryableErrors: 0, deferred: false, executeAt: null };
   }
 
-  return { appliedCount: appliedEvents.length, retryableErrors };
+  let outcomeHandled = false;
+
+  const handleOutcome = async (outcome: GuildVisualOutcome): Promise<void> => {
+    if (outcomeHandled) return;
+    outcomeHandled = true;
+
+    for (const failure of outcome.failed) {
+      await sendItemErrorEmbed(guild, config, failure.item, failure.error);
+    }
+
+    if (outcome.applied.length > 0) {
+      const sortedApplied = [...outcome.applied].sort(
+        (a, b) => APPLIED_DISPLAY_ORDER[a.type] - APPLIED_DISPLAY_ORDER[b.type]
+      );
+      const lines = sortedApplied.map(
+        (ev) => `• ${getAppliedLineLabel(config.locale, ev.type)} - <#${ev.channelId}>`
+      );
+      const dateFooter = formatLocalDateDisplay(config.timezone, config.locale);
+
+      const summaryEmbed = new EmbedBuilder()
+        .setColor(PRIMARY_COLOR)
+        .setTitle(t(config.locale, 'logAppliedTitle'))
+        .setDescription(lines.join('\n'))
+        .setFooter({ text: `${dateFooter} • ${config.timezone}` });
+
+      await sendLogEmbed(guild, summaryEmbed);
+    }
+
+    const targetAutoDateKey = !options.force
+      ? options.dateKey
+      : pendingAutoDateKeyByGuild.get(guild.id);
+    if (targetAutoDateKey) {
+      pendingAutoDateKeyByGuild.delete(guild.id);
+      const retryableErrors = outcome.failed.filter((f) => f.retryable).length;
+      await finalizeScheduledGuildState(
+        guild,
+        config,
+        targetAutoDateKey,
+        outcome.applied.length,
+        retryableErrors
+      );
+    }
+  };
+
+  const triggerOutcome = await scheduleGuildVisualTrigger({
+    guild,
+    items: validItems,
+    priority: options.force ? 'high' : 'normal',
+    initialDelayMs: options.initialDelayMs,
+    resolveAsset: (item) => refreshDiscordAttachmentUrlIfNeeded(item.value),
+    onComplete: handleOutcome,
+  });
+
+  if (triggerOutcome.deferred) {
+    if (!options.force) {
+      pendingAutoDateKeyByGuild.set(guild.id, options.dateKey);
+    }
+    if (triggerOutcome.newlyDeferred && triggerOutcome.executeAt) {
+      const sortedQueued = [...validItems].sort(
+        (a, b) => APPLIED_DISPLAY_ORDER[a.type] - APPLIED_DISPLAY_ORDER[b.type]
+      );
+      const itemsText = sortedQueued
+        .map((ev) => `• ${getAppliedLineLabel(config.locale, ev.type)} - <#${ev.channelId}>`)
+        .join('\n');
+      const unix = Math.floor(triggerOutcome.executeAt / 1000);
+      const queuedEmbed = new EmbedBuilder()
+        .setColor(0xf0b232)
+        .setTitle(t(config.locale, 'logQueuedTitle'))
+        .setDescription(
+          t(config.locale, 'logQueuedDesc', {
+            when: `<t:${unix}:R>`,
+            items: itemsText,
+          })
+        )
+        .setTimestamp();
+
+      await sendLogEmbed(guild, queuedEmbed);
+    }
+
+    return {
+      appliedCount: 0,
+      retryableErrors: 0,
+      deferred: true,
+      executeAt: triggerOutcome.executeAt,
+    };
+  }
+
+  return {
+    appliedCount: triggerOutcome.applied.length,
+    retryableErrors: triggerOutcome.failed.filter((f) => f.retryable).length,
+    deferred: false,
+    executeAt: null,
+  };
 }
 
 export async function processDailyEvents(
   client: Client,
   options: { force?: boolean; guildId?: string } = {}
-): Promise<{ checkedGuilds: number; queuedEvents: number; appliedEvents: number }> {
+): Promise<{
+  checkedGuilds: number;
+  queuedEvents: number;
+  appliedEvents: number;
+  deferredGuilds: number;
+  nextSyncAt: number | null;
+}> {
   let checkedGuilds = 0;
   let queuedEvents = 0;
   let appliedEvents = 0;
+  let deferredGuilds = 0;
+  let nextSyncAt: number | null = null;
 
   const guilds = options.guildId
     ? ([client.guilds.cache.get(options.guildId)].filter(Boolean) as Guild[])
     : Array.from(client.guilds.cache.values());
 
   const tasks: Promise<void>[] = [];
+  let dueGuildWaveIndex = 0;
 
   for (const guild of guilds) {
     try {
@@ -297,6 +418,11 @@ export async function processDailyEvents(
       if (!options.force) {
         if (lastRunDate === dateKey) {
           lastTriggeredByGuild.set(guild.id, dateKey);
+          continue;
+        }
+
+        // Skip re-queuing while an automatic trigger for this server is already waiting in the smart queue
+        if (hasPendingGuildVisual(guild.id)) {
           continue;
         }
 
@@ -328,40 +454,33 @@ export async function processDailyEvents(
         continue;
       }
 
+      const waveDelayMs = Math.min(300_000, dueGuildWaveIndex * 350);
+      dueGuildWaveIndex += 1;
       queuedEvents += matching.length;
       inFlightGuilds.add(guild.id);
 
       tasks.push(
-        enqueueTask(async () => {
+        (async () => {
           try {
-            const outcome = await applyGuildDailyEvents(guild, config, matching);
+            const outcome = await applyGuildDailyEvents(guild, config, matching, {
+              force: Boolean(options.force),
+              dateKey,
+              initialDelayMs: waveDelayMs,
+            });
             appliedEvents += outcome.appliedCount;
-
-            if (!options.force) {
-              if (outcome.appliedCount > 0 || outcome.retryableErrors === 0) {
-                lastTriggeredByGuild.set(guild.id, dateKey);
-                retryStateByGuild.delete(guild.id);
-                await markGuildLastRunDate(guild, config, dateKey);
-              } else {
-                const prev = retryStateByGuild.get(guild.id);
-                const attempts = prev && prev.dateKey === dateKey ? prev.attempts + 1 : 1;
-                if (attempts >= MAX_TRANSIENT_RETRIES) {
-                  lastTriggeredByGuild.set(guild.id, dateKey);
-                  retryStateByGuild.delete(guild.id);
-                  await markGuildLastRunDate(guild, config, dateKey);
-                } else {
-                  retryStateByGuild.set(guild.id, {
-                    dateKey,
-                    attempts,
-                    nextRetryAt: Date.now() + RETRY_BASE_DELAY_MS * attempts,
-                  });
-                }
+            if (outcome.deferred) {
+              deferredGuilds += 1;
+              if (
+                outcome.executeAt !== null &&
+                (nextSyncAt === null || outcome.executeAt < nextSyncAt)
+              ) {
+                nextSyncAt = outcome.executeAt;
               }
             }
           } finally {
             inFlightGuilds.delete(guild.id);
           }
-        })
+        })()
       );
     } catch (err) {
       console.error(`[Logoto] Error evaluating daily events for guild ${guild.id}:`, err);
@@ -372,7 +491,7 @@ export async function processDailyEvents(
     await Promise.allSettled(tasks);
   }
 
-  return { checkedGuilds, queuedEvents, appliedEvents };
+  return { checkedGuilds, queuedEvents, appliedEvents, deferredGuilds, nextSyncAt };
 }
 
 export async function runScheduledCycle(client: Client): Promise<void> {
@@ -412,8 +531,9 @@ export function stopScheduler(): void {
     clearInterval(intervalHandle);
     intervalHandle = null;
   }
+  stopDiscordQueue();
 }
 
 export async function drainScheduler(timeoutMs = 3000): Promise<void> {
-  await Promise.race([queueChain.catch(() => {}), sleep(timeoutMs)]);
+  await drainDiscordQueue(timeoutMs);
 }

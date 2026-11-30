@@ -6,11 +6,16 @@ import { t } from '../bot/i18n/index.js';
 import {
   buildEventChannelName,
   deleteEvent,
+  importGuildEntries,
   listEvents,
   parseEventChannelName,
   updateEventChannel,
   upsertEvent,
 } from '../bot/services/eventService.js';
+import {
+  getGuildQueueStatus,
+  getPendingChannelMeta,
+} from '../bot/services/discordQueueService.js';
 import {
   canBotManageRoles,
   disableRestoreRole,
@@ -22,7 +27,6 @@ import {
   getLocalDateParts,
   isValidTimeZone,
   normalizeTimeZone,
-  parseConfigFromTopic,
   setGuildConfig,
   syncRestoreRoleOverwrites,
 } from '../bot/services/guildConfigService.js';
@@ -158,6 +162,7 @@ async function buildGuildDetailResponse(guild: Guild) {
   const locale = config.locale;
   const botPerms = await checkBotGuildPermissions(guild, locale);
   const events = await listEvents(guild);
+  const queue = getGuildQueueStatus(guild.id);
 
   return {
     guild: {
@@ -179,10 +184,13 @@ async function buildGuildDetailResponse(guild: Guild) {
         restoreRole: config.restoreRoleEnabled,
       }),
       localTime: formatLocalDateTimeDisplay(config.timezone, config.locale),
+      syncPending: Boolean(config.syncPending),
+      syncAt: config.syncAt ?? null,
     },
     botPermissionsOk: botPerms.ok,
     botPermissionsError: botPerms.ok ? null : botPerms.embed.data.description ?? null,
     botCanManageRoles: canBotManageRoles(guild),
+    queue,
     events: events.map((ev) => ({
       id: ev.channel.id,
       channelName: buildEventChannelName(ev.type, ev.day, ev.month),
@@ -191,6 +199,8 @@ async function buildGuildDetailResponse(guild: Guild) {
       month: ev.month,
       value: ev.value,
       boostWarning: getBoostRequirementWarning(guild, ev.type, locale),
+      syncPending: Boolean(ev.syncPending),
+      syncAt: ev.syncAt ?? null,
     })),
   };
 }
@@ -387,11 +397,15 @@ export function registerDashboardRoutes(
         nextTz = candidate;
       }
 
+      let configDeferred = false;
+      let configSyncAt: number | null = null;
       if (nextTz !== undefined || req.body?.locale) {
-        await setGuildConfig(guild, {
+        const updatedCfg = await setGuildConfig(guild, {
           timezone: nextTz,
           locale: req.body?.locale ? nextLocale : undefined,
         });
+        configDeferred = Boolean(updatedCfg.syncPending);
+        configSyncAt = updatedCfg.syncAt ?? null;
       }
 
       if (req.body?.restoreRole === false) {
@@ -432,7 +446,12 @@ export function registerDashboardRoutes(
       }
 
       const detail = await buildGuildDetailResponse(guild);
-      res.json(restoreSummary ? { ...detail, restoreSummary } : detail);
+      res.json({
+        ...detail,
+        ...(restoreSummary ? { restoreSummary } : {}),
+        deferred: configDeferred || Boolean(detail.config.syncPending),
+        syncAt: configSyncAt ?? detail.config.syncAt ?? null,
+      });
     } catch (err) {
       console.error('[Logoto] Dashboard config update failed:', err);
       res.status(500).json({
@@ -480,9 +499,15 @@ export function registerDashboardRoutes(
       return;
     }
 
-    await upsertEvent(guild, { type, day, month, value });
+    const upsertResult = await upsertEvent(guild, { type, day, month, value });
     await guild.channels.fetch().catch(() => null);
-    res.json(await buildGuildDetailResponse(guild));
+    const detail = await buildGuildDetailResponse(guild);
+    res.json({
+      ...detail,
+      deferred: Boolean(upsertResult.deferred),
+      unchanged: Boolean(upsertResult.unchanged),
+      syncAt: upsertResult.syncAt ?? null,
+    });
   });
 
   // Edit event value or date/type (/settings -> Modifier / Supprimer)
@@ -506,7 +531,8 @@ export function registerDashboardRoutes(
         return;
       }
       const ch = guild.channels.cache.get(channelId);
-      const existingParsed = ch ? parseEventChannelName(ch.name) : null;
+      const effectiveChannelName = ch ? getPendingChannelMeta(ch.id)?.name ?? ch.name : '';
+      const existingParsed = effectiveChannelName ? parseEventChannelName(effectiveChannelName) : null;
       if (!ch || !existingParsed) {
         res.status(404).json({ error: 'Salon événement introuvable.' });
         return;
@@ -560,7 +586,13 @@ export function registerDashboardRoutes(
       }
 
       await guild.channels.fetch().catch(() => null);
-      res.json(await buildGuildDetailResponse(guild));
+      const detail = await buildGuildDetailResponse(guild);
+      res.json({
+        ...detail,
+        deferred: Boolean(updated.deferred),
+        unchanged: Boolean(updated.unchanged),
+        syncAt: updated.syncAt ?? null,
+      });
     }
   );
 
@@ -665,60 +697,15 @@ export function registerDashboardRoutes(
         return;
       }
 
-      let created = 0;
-      let updated = 0;
-      let configUpdated = 0;
-      let skipped = 0;
-
-      for (const entry of entries) {
-        if (entry.name.toLowerCase() === 'log-logoto') {
-          const parsedCfg = parseConfigFromTopic(entry.topic);
-          await setGuildConfig(guild, {
-            timezone: parsedCfg.timezone,
-            locale: parsedCfg.locale,
-            restoreRole: parsedCfg.restoreRole,
-          });
-          if (parsedCfg.restoreRole) {
-            await enableRestoreRole(guild).catch(() => {});
-          }
-          configUpdated += 1;
-          continue;
-        }
-
-        const parsedEv = parseEventChannelName(entry.name);
-        if (!parsedEv) {
-          skipped += 1;
-          continue;
-        }
-
-        if (parsedEv.type === 'n') {
-          if (!isValidServerName(entry.topic)) {
-            skipped += 1;
-            continue;
-          }
-        } else if (!isSafeImageUrl(entry.topic)) {
-          skipped += 1;
-          continue;
-        }
-
-        const result = await upsertEvent(guild, {
-          type: parsedEv.type,
-          day: parsedEv.day,
-          month: parsedEv.month,
-          value: entry.topic,
-        });
-        if (result.created) {
-          created += 1;
-        } else {
-          updated += 1;
-        }
-      }
+      const importSummary = await importGuildEntries(guild, entries);
 
       await guild.channels.fetch().catch(() => null);
       const detail = await buildGuildDetailResponse(guild);
       res.json({
         ...detail,
-        importSummary: { created, updated, configUpdated, skipped },
+        importSummary,
+        deferred: importSummary.deferred > 0,
+        syncAt: importSummary.nextSyncAt,
       });
     }
   );

@@ -31,11 +31,13 @@ import {
 import {
   buildEventChannelName,
   deleteEvent,
+  importGuildEntries,
   listEvents,
   parseEventChannelName,
   updateEventChannel,
   upsertEvent,
 } from '../services/eventService.js';
+import { getPendingChannelMeta } from '../services/discordQueueService.js';
 import {
   canBotManageRoles,
   disableRestoreRole,
@@ -45,7 +47,6 @@ import {
   getGuildConfig,
   isValidTimeZone,
   normalizeTimeZone,
-  parseConfigFromTopic,
   RESTORE_ROLE_NAME,
   setGuildConfig,
   syncRestoreRoleOverwrites,
@@ -435,19 +436,26 @@ async function buildManageListPayload(guild: Guild, locale: SupportedLocale, pag
   return { embeds: [embed], components };
 }
 
+function formatDiscordRelativeTime(executeAt?: number | null): string {
+  if (!executeAt || !Number.isFinite(executeAt)) return '<t:' + Math.ceil((Date.now() + 60_000) / 1000) + ':R>';
+  return `<t:${Math.ceil(executeAt / 1000)}:R>`;
+}
+
 function buildEventDetailPayload(
   guild: Guild,
   locale: SupportedLocale,
   channelId: string
 ) {
   const channel = guild.channels.cache.get(channelId);
-  const parsed = channel ? parseEventChannelName(channel.name) : null;
+  const pending = channel ? getPendingChannelMeta(channel.id) : null;
+  const effectiveName = pending?.name ?? channel?.name ?? '';
+  const parsed = effectiveName ? parseEventChannelName(effectiveName) : null;
   if (!channel || !parsed || !('topic' in channel)) {
     return null;
   }
 
   const channelName = buildEventChannelName(parsed.type, parsed.day, parsed.month);
-  const value = (channel.topic ?? '').trim() || '—';
+  const value = (pending?.topic ?? channel.topic ?? '').trim() || '—';
   const boostWarning = getBoostRequirementWarning(guild, parsed.type, locale);
   const baseDesc = t(locale, 'manageDetailDesc', {
     channel: `<#${channel.id}>`,
@@ -455,11 +463,15 @@ function buildEventDetailPayload(
     date: `${parsed.day} ${getMonthName(locale, parsed.month)} (${parsed.day}/${parsed.month})`,
     value,
   });
+  const deferredNote = pending
+    ? t(locale, 'eventSavedDeferredNote', { when: formatDiscordRelativeTime(pending.executeAt) })
+    : null;
+  const extraNotes = [deferredNote, boostWarning].filter((n): n is string => Boolean(n));
 
   const embed = new EmbedBuilder()
     .setColor(PRIMARY_COLOR)
     .setTitle(t(locale, 'manageDetailTitle', { channelName }))
-    .setDescription(boostWarning ? `${baseDesc}\n\n${boostWarning}` : baseDesc);
+    .setDescription(extraNotes.length > 0 ? `${baseDesc}\n\n${extraNotes.join('\n\n')}` : baseDesc);
 
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
@@ -1061,64 +1073,19 @@ export async function handleSettingsInteraction(
             return;
           }
 
-          let created = 0;
-          let updated = 0;
-          let configUpdated = 0;
-          let skipped = 0;
-
-          for (const entry of entries) {
-            if (entry.name.toLowerCase() === 'log-logoto') {
-              const parsedCfg = parseConfigFromTopic(entry.topic);
-              await setGuildConfig(guild, {
-                timezone: parsedCfg.timezone,
-                locale: parsedCfg.locale,
-                restoreRole: parsedCfg.restoreRole,
-              });
-              if (parsedCfg.restoreRole) {
-                await enableRestoreRole(guild).catch(() => {});
-              }
-              configUpdated += 1;
-              continue;
-            }
-
-            const parsedEv = parseEventChannelName(entry.name);
-            if (!parsedEv) {
-              skipped += 1;
-              continue;
-            }
-
-            if (parsedEv.type === 'n') {
-              if (!isValidServerName(entry.topic)) {
-                skipped += 1;
-                continue;
-              }
-            } else if (!isSafeImageUrl(entry.topic)) {
-              skipped += 1;
-              continue;
-            }
-
-            const result = await upsertEvent(guild, {
-              type: parsedEv.type,
-              day: parsedEv.day,
-              month: parsedEv.month,
-              value: entry.topic,
-            });
-            if (result.created) {
-              created += 1;
-            } else {
-              updated += 1;
-            }
-          }
+          const summary = await importGuildEntries(guild, entries);
 
           const resultEmbed = new EmbedBuilder()
             .setColor(PRIMARY_COLOR)
             .setTitle(t(locale, 'importResultTitle'))
             .setDescription(
               t(locale, 'importResultDesc', {
-                created,
-                updated,
-                configUpdated,
-                skipped,
+                created: summary.created,
+                updated: summary.updated,
+                unchanged: summary.unchanged,
+                deferred: summary.deferred,
+                configUpdated: summary.configUpdated,
+                skipped: summary.skipped,
               })
             )
             .setTimestamp();
@@ -1600,7 +1567,7 @@ export async function handleSettingsInteraction(
       }
 
       await interaction.deferUpdate();
-      const { channel, created } = await upsertEvent(guild, {
+      const { channel, created, deferred, syncAt } = await upsertEvent(guild, {
         type: draft.type,
         day: draft.day,
         month: draft.month,
@@ -1610,16 +1577,19 @@ export async function handleSettingsInteraction(
       const channelName = buildEventChannelName(draft.type, draft.day, draft.month);
       clearSettingsSession(guild.id, userId);
 
+      const savedBase = t(locale, created ? 'eventSavedCreated' : 'eventSavedUpdated', {
+        channel: `<#${channel.id}>`,
+        channelName,
+        value,
+      });
+      const deferredNote = deferred
+        ? `\n\n${t(locale, 'eventSavedDeferredNote', { when: formatDiscordRelativeTime(syncAt) })}`
+        : '';
+
       const embed = new EmbedBuilder()
         .setColor(PRIMARY_COLOR)
         .setTitle(t(locale, 'eventSavedTitle'))
-        .setDescription(
-          t(locale, created ? 'eventSavedCreated' : 'eventSavedUpdated', {
-            channel: `<#${channel.id}>`,
-            channelName,
-            value,
-          })
-        );
+        .setDescription(`${savedBase}${deferredNote}`);
 
       const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
         new ButtonBuilder()
