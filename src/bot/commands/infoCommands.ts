@@ -12,6 +12,7 @@ import { buildSiteUrls, getConfiguredSiteOrigin } from '../../server/siteDomain.
 import { normalizeLocale, t } from '../i18n/index.js';
 import { getGuildConfig } from '../services/guildConfigService.js';
 import { botStartedAtUnix } from '../services/schedulerService.js';
+import { BOT_FOOTER_TEXT } from '../../shared/version.js';
 import { PRIMARY_COLOR, type SupportedLocale } from '../types.js';
 import { normalizeExternalUrl } from '../utils/validators.js';
 
@@ -166,7 +167,9 @@ export async function handleAboutCommand(interaction: ChatInputCommandInteractio
       name: t(locale, 'aboutUptimeField'),
       value: `<t:${botStartedAtUnix}:R>`,
       inline: true,
-    });
+    })
+    .setFooter({ text: BOT_FOOTER_TEXT })
+    .setTimestamp();
 
   if (interaction.client.user?.displayAvatarURL()) {
     embed.setThumbnail(interaction.client.user.displayAvatarURL());

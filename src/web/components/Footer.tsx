@@ -1,3 +1,4 @@
+import { BOT_VERSION_TAG } from '../../shared/version';
 import { EXTERNAL_LINKS, UI_COPY } from '../translations';
 import type { PageRoute, WebLocale } from '../types';
 
@@ -16,6 +17,10 @@ export function Footer({ locale, onNavigate }: FooterProps) {
       <div className="max-w-[1320px] mx-auto px-4 sm:px-6 lg:px-10 py-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-sm text-[#b9bbbe]">
         <p className="tabular-nums text-center sm:text-left">
           &copy; {year} {copy.rights}
+          <span aria-hidden="true" className="text-white/25 mx-2">
+            ·
+          </span>
+          <span className="text-[#a3ab72] font-medium">{BOT_VERSION_TAG}</span>
         </p>
 
         <div className="flex flex-wrap items-center justify-center gap-x-6 gap-y-2">

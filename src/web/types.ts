@@ -32,11 +32,13 @@ export interface BotStatsPayload {
   guildCount: number | null;
   online: boolean;
   clientId: string;
+  version?: string;
   startedAtUnix: number;
 }
 
 export interface BotStatusPayload {
   success: boolean;
+  version?: string;
   discordReady: boolean;
   services: Array<{
     name: string;

@@ -12,6 +12,7 @@ import {
 import { registerDiscordAuthRoutes } from './src/server/auth.js';
 import { registerDashboardRoutes } from './src/server/dashboardRoutes.js';
 import { getSiteOriginFromRequest } from './src/server/siteDomain.js';
+import { BOT_VERSION } from './src/shared/version.js';
 
 const app = express();
 app.disable('x-powered-by');
@@ -104,6 +105,7 @@ app.get('/api/stats', (_req, res) => {
     guildCount: snap.guildCount,
     online: snap.ready,
     clientId: snap.clientId,
+    version: BOT_VERSION,
     startedAtUnix: botStartedAtUnix,
     cachedAt: snap.cachedAtIso,
   });
@@ -118,6 +120,7 @@ app.get('/api/status', (_req, res) => {
 
   res.status(200).json({
     success: true,
+    version: BOT_VERSION,
     discordReady: snap.ready,
     services: [
       {

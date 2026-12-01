@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { AttachmentBuilder, EmbedBuilder, PermissionsBitField, type Client, type Guild } from 'discord.js';
 import express, { type Express, type NextFunction, type Response } from 'express';
+import { BOT_VERSION } from '../shared/version.js';
 import { followAnnouncementsInLogChannel } from '../bot/commands/setupCommand.js';
 import { t } from '../bot/i18n/index.js';
 import {
@@ -1079,7 +1080,7 @@ export function registerDashboardRoutes(
 
         const sxcuResp = await fetch('https://sxcu.net/api/files/create', {
           method: 'POST',
-          headers: { 'User-Agent': 'LogotoBot/2.0' },
+          headers: { 'User-Agent': `LogotoBot/${BOT_VERSION}` },
           body: sxcuForm,
           signal: AbortSignal.timeout(25_000),
         });

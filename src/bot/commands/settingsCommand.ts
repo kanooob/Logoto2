@@ -51,6 +51,7 @@ import {
   setGuildConfig,
   syncRestoreRoleOverwrites,
 } from '../services/guildConfigService.js';
+import { BOT_FOOTER_TEXT } from '../../shared/version.js';
 import { PRIMARY_COLOR, type EventType, type SupportedLocale } from '../types.js';
 import {
   checkBotGuildPermissions,
@@ -69,6 +70,10 @@ const EVENT_TYPES: readonly EventType[] = ['l', 'n', 'b', 'i'];
 const PAGE_SIZE = 25;
 const MAX_IMPORT_BYTES = 512 * 1024;
 const ALLOWED_DISCORD_CDN_HOSTS = new Set(['cdn.discordapp.com', 'media.discordapp.net']);
+
+function withVersionFooter(embed: EmbedBuilder): EmbedBuilder {
+  return embed.setFooter({ text: BOT_FOOTER_TEXT });
+}
 
 const activeImportCollectors = new Map<string, MessageCollector>();
 
@@ -135,6 +140,7 @@ async function buildMainSettingsPayload(guild: Guild, fallbackLocale?: Supported
       name: t(locale, 'settingsEventsField', { count: events.length }),
       value: lines.length > 0 ? lines.join('\n') : t(locale, 'settingsNoEvents'),
     })
+    .setFooter({ text: BOT_FOOTER_TEXT })
     .setTimestamp();
 
   const row1 = new ActionRowBuilder<ButtonBuilder>().addComponents(
@@ -178,10 +184,12 @@ async function buildMainSettingsPayload(guild: Guild, fallbackLocale?: Supported
 
 function buildTimezonePayload(locale: SupportedLocale, currentTz: string) {
   const normalizedCurrent = normalizeTimeZone(currentTz) ?? currentTz;
-  const embed = new EmbedBuilder()
-    .setColor(PRIMARY_COLOR)
-    .setTitle(t(locale, 'settingsTzTitle'))
-    .setDescription(t(locale, 'settingsTzDesc', { tz: currentTz }));
+  const embed = withVersionFooter(
+    new EmbedBuilder()
+      .setColor(PRIMARY_COLOR)
+      .setTitle(t(locale, 'settingsTzTitle'))
+      .setDescription(t(locale, 'settingsTzDesc', { tz: currentTz }))
+  );
 
   const menu = new StringSelectMenuBuilder()
     .setCustomId('settings:tz_select')
@@ -215,10 +223,12 @@ function buildTimezonePayload(locale: SupportedLocale, currentTz: string) {
 }
 
 function buildLanguagePayload(locale: SupportedLocale) {
-  const embed = new EmbedBuilder()
-    .setColor(PRIMARY_COLOR)
-    .setTitle(t(locale, 'settingsLangTitle'))
-    .setDescription(t(locale, 'settingsLangDesc', { lang: locale }));
+  const embed = withVersionFooter(
+    new EmbedBuilder()
+      .setColor(PRIMARY_COLOR)
+      .setTitle(t(locale, 'settingsLangTitle'))
+      .setDescription(t(locale, 'settingsLangDesc', { lang: locale }))
+  );
 
   const menu = new StringSelectMenuBuilder()
     .setCustomId('settings:lang_select')
@@ -249,10 +259,12 @@ async function buildRestoreRolePayload(guild: Guild, locale: SupportedLocale) {
       })}`
     : `❌ ${t(locale, 'settingsRestoreStatusOff')}`;
 
-  const embed = new EmbedBuilder()
-    .setColor(PRIMARY_COLOR)
-    .setTitle(t(locale, 'settingsRestoreTitle'))
-    .setDescription(t(locale, 'settingsRestoreDesc', { status }));
+  const embed = withVersionFooter(
+    new EmbedBuilder()
+      .setColor(PRIMARY_COLOR)
+      .setTitle(t(locale, 'settingsRestoreTitle'))
+      .setDescription(t(locale, 'settingsRestoreDesc', { status }))
+  );
 
   const row = new ActionRowBuilder<ButtonBuilder>();
   if (config.restoreRoleEnabled) {
@@ -353,10 +365,12 @@ function buildCreateEventPayload(
   const warnings = [boostWarning, invalidDateWarning].filter((w): w is string => Boolean(w));
   const description = warnings.length > 0 ? `${baseDesc}\n\n${warnings.join('\n\n')}` : baseDesc;
 
-  const embed = new EmbedBuilder()
-    .setColor(PRIMARY_COLOR)
-    .setTitle(t(locale, 'createEventTitle'))
-    .setDescription(description);
+  const embed = withVersionFooter(
+    new EmbedBuilder()
+      .setColor(PRIMARY_COLOR)
+      .setTitle(t(locale, 'createEventTitle'))
+      .setDescription(description)
+  );
 
   const ready = Boolean(
     draft.type && draft.month && draft.day && isValidDayForMonth(draft.day, draft.month)
@@ -389,10 +403,12 @@ async function buildManageListPayload(guild: Guild, locale: SupportedLocale, pag
   const safePage = Math.max(0, Math.min(page, totalPages - 1));
   const slice = events.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE);
 
-  const embed = new EmbedBuilder()
-    .setColor(PRIMARY_COLOR)
-    .setTitle(t(locale, 'manageSelectTitle'))
-    .setDescription(t(locale, 'manageSelectDesc'));
+  const embed = withVersionFooter(
+    new EmbedBuilder()
+      .setColor(PRIMARY_COLOR)
+      .setTitle(t(locale, 'manageSelectTitle'))
+      .setDescription(t(locale, 'manageSelectDesc'))
+  );
 
   const components: Array<ActionRowBuilder<StringSelectMenuBuilder> | ActionRowBuilder<ButtonBuilder>> = [];
 
@@ -468,10 +484,12 @@ function buildEventDetailPayload(
     : null;
   const extraNotes = [deferredNote, boostWarning].filter((n): n is string => Boolean(n));
 
-  const embed = new EmbedBuilder()
-    .setColor(PRIMARY_COLOR)
-    .setTitle(t(locale, 'manageDetailTitle', { channelName }))
-    .setDescription(extraNotes.length > 0 ? `${baseDesc}\n\n${extraNotes.join('\n\n')}` : baseDesc);
+  const embed = withVersionFooter(
+    new EmbedBuilder()
+      .setColor(PRIMARY_COLOR)
+      .setTitle(t(locale, 'manageDetailTitle', { channelName }))
+      .setDescription(extraNotes.length > 0 ? `${baseDesc}\n\n${extraNotes.join('\n\n')}` : baseDesc)
+  );
 
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
@@ -526,10 +544,12 @@ function buildEditDateTypePayload(
   const warnings = [boostWarning, invalidDateWarning].filter((w): w is string => Boolean(w));
   const description = warnings.length > 0 ? `${baseDesc}\n\n${warnings.join('\n\n')}` : baseDesc;
 
-  const embed = new EmbedBuilder()
-    .setColor(PRIMARY_COLOR)
-    .setTitle(t(locale, 'editDateTypeTitle', { channelName: oldName }))
-    .setDescription(description);
+  const embed = withVersionFooter(
+    new EmbedBuilder()
+      .setColor(PRIMARY_COLOR)
+      .setTitle(t(locale, 'editDateTypeTitle', { channelName: oldName }))
+      .setDescription(description)
+  );
 
   const ready = Boolean(
     draft.type && draft.month && draft.day && isValidDayForMonth(draft.day, draft.month)
@@ -964,16 +984,18 @@ export async function handleSettingsInteraction(
         name: `logoto-export-${fileDate}.txt`,
       });
 
-      const embed = new EmbedBuilder()
-        .setColor(PRIMARY_COLOR)
-        .setTitle(t(locale, 'exportTitle'))
-        .setDescription(
-          t(locale, 'exportDesc', {
-            count: exportedCount,
-            createdAt: createdAtIso,
-          })
-        )
-        .setTimestamp();
+      const embed = withVersionFooter(
+        new EmbedBuilder()
+          .setColor(PRIMARY_COLOR)
+          .setTitle(t(locale, 'exportTitle'))
+          .setDescription(
+            t(locale, 'exportDesc', {
+              count: exportedCount,
+              createdAt: createdAtIso,
+            })
+          )
+          .setTimestamp()
+      );
 
       await interaction.reply({
         embeds: [embed],
@@ -999,10 +1021,12 @@ export async function handleSettingsInteraction(
         prevCollector.stop('replaced');
       }
 
-      const embed = new EmbedBuilder()
-        .setColor(PRIMARY_COLOR)
-        .setTitle(t(locale, 'importPromptTitle'))
-        .setDescription(t(locale, 'importPromptDesc'));
+      const embed = withVersionFooter(
+        new EmbedBuilder()
+          .setColor(PRIMARY_COLOR)
+          .setTitle(t(locale, 'importPromptTitle'))
+          .setDescription(t(locale, 'importPromptDesc'))
+      );
 
       const cancelRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
         new ButtonBuilder()
@@ -1033,10 +1057,12 @@ export async function handleSettingsInteraction(
         if (!attachment || attachment.size > MAX_IMPORT_BYTES) {
           await interaction.editReply({
             embeds: [
-              new EmbedBuilder()
-                .setColor(0xed4245)
-                .setTitle(t(locale, 'importPromptTitle'))
-                .setDescription(t(locale, 'importInvalidFile')),
+              withVersionFooter(
+                new EmbedBuilder()
+                  .setColor(0xed4245)
+                  .setTitle(t(locale, 'importPromptTitle'))
+                  .setDescription(t(locale, 'importInvalidFile'))
+              ),
             ],
             components: [],
           }).catch(() => {});
@@ -1063,10 +1089,12 @@ export async function handleSettingsInteraction(
           if (entries.length === 0) {
             await interaction.editReply({
               embeds: [
-                new EmbedBuilder()
-                  .setColor(0xed4245)
-                  .setTitle(t(locale, 'importPromptTitle'))
-                  .setDescription(t(locale, 'importInvalidFile')),
+                withVersionFooter(
+                  new EmbedBuilder()
+                    .setColor(0xed4245)
+                    .setTitle(t(locale, 'importPromptTitle'))
+                    .setDescription(t(locale, 'importInvalidFile'))
+                ),
               ],
               components: [],
             }).catch(() => {});
@@ -1075,30 +1103,34 @@ export async function handleSettingsInteraction(
 
           const summary = await importGuildEntries(guild, entries);
 
-          const resultEmbed = new EmbedBuilder()
-            .setColor(PRIMARY_COLOR)
-            .setTitle(t(locale, 'importResultTitle'))
-            .setDescription(
-              t(locale, 'importResultDesc', {
-                created: summary.created,
-                updated: summary.updated,
-                unchanged: summary.unchanged,
-                deferred: summary.deferred,
-                configUpdated: summary.configUpdated,
-                skipped: summary.skipped,
-              })
-            )
-            .setTimestamp();
+          const resultEmbed = withVersionFooter(
+            new EmbedBuilder()
+              .setColor(PRIMARY_COLOR)
+              .setTitle(t(locale, 'importResultTitle'))
+              .setDescription(
+                t(locale, 'importResultDesc', {
+                  created: summary.created,
+                  updated: summary.updated,
+                  unchanged: summary.unchanged,
+                  deferred: summary.deferred,
+                  configUpdated: summary.configUpdated,
+                  skipped: summary.skipped,
+                })
+              )
+              .setTimestamp()
+          );
 
           await interaction.editReply({ embeds: [resultEmbed], components: [] }).catch(() => {});
         } catch (err) {
           console.error('[Logoto] Import failed:', err);
           await interaction.editReply({
             embeds: [
-              new EmbedBuilder()
-                .setColor(0xed4245)
-                .setTitle(t(locale, 'importPromptTitle'))
-                .setDescription(t(locale, 'importInvalidFile')),
+              withVersionFooter(
+                new EmbedBuilder()
+                  .setColor(0xed4245)
+                  .setTitle(t(locale, 'importPromptTitle'))
+                  .setDescription(t(locale, 'importInvalidFile'))
+              ),
             ],
             components: [],
           }).catch(() => {});
@@ -1110,10 +1142,12 @@ export async function handleSettingsInteraction(
         if (reason === 'time') {
           void interaction.editReply({
             embeds: [
-              new EmbedBuilder()
-                .setColor(PRIMARY_COLOR)
-                .setTitle(t(locale, 'importPromptTitle'))
-                .setDescription(t(locale, 'importTimeout')),
+              withVersionFooter(
+                new EmbedBuilder()
+                  .setColor(PRIMARY_COLOR)
+                  .setTitle(t(locale, 'importPromptTitle'))
+                  .setDescription(t(locale, 'importTimeout'))
+              ),
             ],
             components: [],
           }).catch(() => {});
@@ -1132,10 +1166,12 @@ export async function handleSettingsInteraction(
       activeImportCollectors.delete(key);
       await interaction.update({
         embeds: [
-          new EmbedBuilder()
-            .setColor(PRIMARY_COLOR)
-            .setTitle(t(locale, 'importPromptTitle'))
-            .setDescription(t(locale, 'importCancelled')),
+          withVersionFooter(
+            new EmbedBuilder()
+              .setColor(PRIMARY_COLOR)
+              .setTitle(t(locale, 'importPromptTitle'))
+              .setDescription(t(locale, 'importCancelled'))
+          ),
         ],
         components: [],
       });
@@ -1328,10 +1364,12 @@ export async function handleSettingsInteraction(
         return true;
       }
 
-      const embed = new EmbedBuilder()
-        .setColor(0xed4245)
-        .setTitle(t(locale, 'deleteConfirmTitle'))
-        .setDescription(t(locale, 'deleteConfirmDesc', { channelName: ch.name, channel: `<#${ch.id}>` }));
+      const embed = withVersionFooter(
+        new EmbedBuilder()
+          .setColor(0xed4245)
+          .setTitle(t(locale, 'deleteConfirmTitle'))
+          .setDescription(t(locale, 'deleteConfirmDesc', { channelName: ch.name, channel: `<#${ch.id}>` }))
+      );
 
       const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
         new ButtonBuilder()
@@ -1356,10 +1394,12 @@ export async function handleSettingsInteraction(
       await interaction.deferUpdate();
       await deleteEvent(guild, channelId);
 
-      const embed = new EmbedBuilder()
-        .setColor(PRIMARY_COLOR)
-        .setTitle(t(locale, 'deleteDoneTitle'))
-        .setDescription(t(locale, 'deleteDoneDesc', { channelName: oldName }));
+      const embed = withVersionFooter(
+        new EmbedBuilder()
+          .setColor(PRIMARY_COLOR)
+          .setTitle(t(locale, 'deleteDoneTitle'))
+          .setDescription(t(locale, 'deleteDoneDesc', { channelName: oldName }))
+      );
 
       const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
         new ButtonBuilder()
@@ -1586,10 +1626,12 @@ export async function handleSettingsInteraction(
         ? `\n\n${t(locale, 'eventSavedDeferredNote', { when: formatDiscordRelativeTime(syncAt) })}`
         : '';
 
-      const embed = new EmbedBuilder()
-        .setColor(PRIMARY_COLOR)
-        .setTitle(t(locale, 'eventSavedTitle'))
-        .setDescription(`${savedBase}${deferredNote}`);
+      const embed = withVersionFooter(
+        new EmbedBuilder()
+          .setColor(PRIMARY_COLOR)
+          .setTitle(t(locale, 'eventSavedTitle'))
+          .setDescription(`${savedBase}${deferredNote}`)
+      );
 
       const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
         new ButtonBuilder()
