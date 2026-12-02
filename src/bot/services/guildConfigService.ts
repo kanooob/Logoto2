@@ -42,6 +42,11 @@ interface VerifiedGuildState {
 const verifiedGuildCache = new Map<string, VerifiedGuildState>();
 const lastTamperedWarnByGuild = new Map<string, string>();
 
+export function clearGuildConfigCache(guildId: string): void {
+  verifiedGuildCache.delete(guildId);
+  lastTamperedWarnByGuild.delete(guildId);
+}
+
 async function persistChannelTopic(
   guild: Guild,
   channel: TextChannel,
@@ -961,28 +966,32 @@ export async function markGuildLastRunDate(
   config: GuildConfig,
   dateKey: string
 ): Promise<void> {
-  if (!config.logChannel || !DATE_KEY_REGEX.test(dateKey)) return;
-  if (config.lastRunDate === dateKey) return;
+  if (!DATE_KEY_REGEX.test(dateKey)) return;
 
   try {
-    const topic = formatConfigTopic(config.timezone, config.locale, {
+    const latestConfig = await getGuildConfig(guild);
+    const targetConfig = latestConfig.logChannel ? latestConfig : config;
+    if (!targetConfig.logChannel) return;
+    if (targetConfig.lastRunDate === dateKey) return;
+
+    const topic = formatConfigTopic(targetConfig.timezone, targetConfig.locale, {
       lastRunDate: dateKey,
-      restoreRole: config.restoreRoleEnabled,
+      restoreRole: targetConfig.restoreRoleEnabled,
       guildId: guild.id,
     });
     verifiedGuildCache.set(guild.id, {
-      categoryId: config.category?.id,
-      logChannelId: config.logChannel.id,
-      timezone: config.timezone,
-      locale: config.locale,
+      categoryId: targetConfig.category?.id,
+      logChannelId: targetConfig.logChannel.id,
+      timezone: targetConfig.timezone,
+      locale: targetConfig.locale,
       lastRunDate: dateKey,
-      restoreRole: config.restoreRoleEnabled,
+      restoreRole: targetConfig.restoreRoleEnabled,
       signed: Boolean(getSigningSecret()),
-      pendingTopic: config.logChannel.topic !== topic ? topic : undefined,
+      pendingTopic: targetConfig.logChannel.topic !== topic ? topic : undefined,
     });
     await persistChannelTopic(
       guild,
-      config.logChannel,
+      targetConfig.logChannel,
       topic,
       'Logoto daily schedule checkpoint',
       'low'

@@ -5,6 +5,7 @@ import {
   ChannelType,
   EmbedBuilder,
   Events,
+  MessageFlags,
   ModalBuilder,
   PermissionsBitField,
   StringSelectMenuBuilder,
@@ -439,6 +440,7 @@ export async function handleOwnerPanelInteraction(
   if (!ownerId || interaction.user.id !== ownerId) {
     await interaction.reply({
       content: 'Accès refusé. Ce panel est réservé au propriétaire du bot.',
+      flags: MessageFlags.Ephemeral,
     });
     return true;
   }
@@ -701,9 +703,15 @@ export async function handleOwnerPanelInteraction(
       await interaction.deferUpdate();
 
       try {
+        if (!/^\d{15,22}$/.test(channelId)) {
+          throw new Error('Identifiant de salon Discord invalide.');
+        }
         const fetched = await client.channels.fetch(channelId);
         if (!fetched || !fetched.isTextBased() || !('send' in fetched)) {
           throw new Error('Salon introuvable ou non textuel.');
+        }
+        if (guildId && 'guildId' in fetched && fetched.guildId !== guildId) {
+          throw new Error('Ce salon n’appartient pas au serveur sélectionné.');
         }
         await fetched.send(text);
 

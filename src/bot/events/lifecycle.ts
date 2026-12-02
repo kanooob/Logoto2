@@ -12,7 +12,11 @@ import {
 } from 'discord.js';
 import { buildSiteUrls, getConfiguredSiteOrigin } from '../../server/siteDomain.js';
 import { normalizeLocale, t } from '../i18n/index.js';
+import { clearGuildImportCollectors } from '../commands/settingsCommand.js';
+import { clearGuildSessions } from '../interactions/sessionStore.js';
+import { clearGuildQueueState } from '../services/discordQueueService.js';
 import {
+  clearGuildConfigCache,
   findRestoreRole,
   getGuildConfig,
   RESTORE_ROLE_NAME,
@@ -21,6 +25,7 @@ import {
 } from '../services/guildConfigService.js';
 import {
   botStartedAtUnix,
+  clearGuildSchedulerState,
   startScheduler,
   updateBotPresence,
 } from '../services/schedulerService.js';
@@ -206,6 +211,11 @@ export function registerLifecycleEvents(client: Client): void {
   });
 
   client.on(Events.GuildDelete, async (guild) => {
+    clearGuildConfigCache(guild.id);
+    clearGuildSchedulerState(guild.id);
+    clearGuildQueueState(guild.id);
+    clearGuildSessions(guild.id);
+    clearGuildImportCollectors(guild.id);
     updateBotPresence(client);
 
     try {

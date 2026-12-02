@@ -435,7 +435,9 @@ export function cancelQueuedTask(coalesceKey: string): boolean {
   let removed = false;
   for (let i = queuedTasks.length - 1; i >= 0; i--) {
     if (queuedTasks[i].coalesceKey === coalesceKey) {
-      queuedTasks.splice(i, 1);
+      const [cancelled] = queuedTasks.splice(i, 1);
+      cancelled.promise.catch(() => {});
+      cancelled.reject(new Error('QUEUE_TASK_CANCELLED'));
       removed = true;
     }
   }
@@ -572,6 +574,7 @@ export async function scheduleChannelMetaEdit(
   inFlightChannelMeta.add(channel.id);
 
   let timedOut = false;
+  let execCompleted = false;
 
   const execPromise = enqueueDiscordTask({
     guildId: guild.id,
@@ -605,9 +608,20 @@ export async function scheduleChannelMetaEdit(
 
   const completion = execPromise
     .then((applied) => {
+      execCompleted = true;
+      const maybePlaceholder = pendingChannelMeta.get(channel.id);
+      if (
+        maybePlaceholder &&
+        !maybePlaceholder.timer &&
+        maybePlaceholder.name === applied.name &&
+        maybePlaceholder.topic === applied.topic
+      ) {
+        pendingChannelMeta.delete(channel.id);
+      }
       applied.onSynced?.({ name: applied.name, topic: applied.topic });
     })
     .catch((err) => {
+      execCompleted = true;
       const retryMs = extractRetryAfterMs(err);
       if (retryMs !== null && !queueStopped && guild.channels.cache.has(channel.id)) {
         // Discord pushed back with 429 on this channel: defer cleanly instead of dropping
@@ -663,7 +677,7 @@ export async function scheduleChannelMetaEdit(
   if (raceResult === 'timeout') {
     timedOut = true;
     const executeAt = Date.now() + 30_000;
-    if (!pendingChannelMeta.has(channel.id)) {
+    if (!execCompleted && !pendingChannelMeta.has(channel.id)) {
       pendingChannelMeta.set(channel.id, {
         guild,
         channel,
@@ -931,7 +945,9 @@ export async function scheduleGuildVisualTrigger(
 
   const dedupedMap = new Map<EventType, GuildVisualItem>();
   for (const item of options.items) {
-    dedupedMap.set(item.type, item);
+    if (!dedupedMap.has(item.type)) {
+      dedupedMap.set(item.type, item);
+    }
   }
   const uniqueItems = Array.from(dedupedMap.values());
 
@@ -1195,6 +1211,32 @@ export function getPendingGuildVisual(guildId: string): PendingGuildVisualSnapsh
     types: Array.from(entry.items.keys()),
     executeAt: entry.executeAt,
   };
+}
+
+export function clearGuildQueueState(guildId: string): void {
+  for (let i = queuedTasks.length - 1; i >= 0; i--) {
+    if (queuedTasks[i].guildId === guildId) {
+      const [cancelled] = queuedTasks.splice(i, 1);
+      cancelled.promise.catch(() => {});
+      cancelled.reject(new Error('QUEUE_TASK_CANCELLED'));
+    }
+  }
+
+  for (const [channelId, entry] of pendingChannelMeta.entries()) {
+    if (entry.guild.id === guildId) {
+      if (entry.timer) clearTimeout(entry.timer);
+      pendingChannelMeta.delete(channelId);
+    }
+  }
+
+  const pendingVisual = pendingGuildVisuals.get(guildId);
+  if (pendingVisual?.timer) {
+    clearTimeout(pendingVisual.timer);
+  }
+  pendingGuildVisuals.delete(guildId);
+  guildVisualHistory.delete(guildId);
+  lastGuildFinishAt.delete(guildId);
+  guildBackoffUntil.delete(guildId);
 }
 
 function cleanupOldHistories(): void {

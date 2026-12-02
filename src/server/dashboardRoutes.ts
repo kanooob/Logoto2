@@ -46,6 +46,25 @@ import {
   type AuthenticatedRequest,
 } from './auth.js';
 
+const MAX_IMPORT_ENTRIES = 500;
+
+function sanitizeExportSingleLine(raw: string): string {
+  return raw.replace(/[\r\n]+/g, ' ').trim();
+}
+
+function asyncRoute(
+  handler: (req: AuthenticatedRequest, res: Response, next: NextFunction) => Promise<void>
+) {
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
+    Promise.resolve(handler(req, res, next)).catch((err) => {
+      console.error(`[Logoto] Unhandled dashboard route error (${req.method} ${req.path}):`, err);
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Erreur interne du serveur.' });
+      }
+    });
+  };
+}
+
 function parseImportEntries(rawText: string): Array<{ name: string; topic: string }> {
   const trimmed = rawText.trim();
   if (!trimmed) return [];
@@ -54,30 +73,28 @@ function parseImportEntries(rawText: string): Array<{ name: string; topic: strin
     try {
       const parsedJson = JSON.parse(trimmed) as unknown;
       const entries: Array<{ name: string; topic: string }> = [];
-      if (Array.isArray(parsedJson)) {
-        for (const item of parsedJson) {
+      const list = Array.isArray(parsedJson)
+        ? parsedJson
+        : parsedJson && typeof parsedJson === 'object' && 'channels' in parsedJson
+          ? (parsedJson as { channels?: unknown }).channels
+          : null;
+
+      if (Array.isArray(list)) {
+        for (const item of list) {
+          if (entries.length >= MAX_IMPORT_ENTRIES) break;
           if (item && typeof item === 'object' && 'name' in item && 'topic' in item) {
-            entries.push({
-              name: String((item as { name: unknown }).name).trim(),
-              topic: String((item as { topic: unknown }).topic).trim(),
-            });
+            const rawName = (item as { name: unknown }).name;
+            const rawTopic = (item as { topic: unknown }).topic;
+            if (typeof rawName === 'string' && typeof rawTopic === 'string') {
+              const name = rawName.trim();
+              const topic = rawTopic.trim();
+              if (name && topic) {
+                entries.push({ name, topic });
+              }
+            }
           }
         }
         return entries;
-      }
-      if (parsedJson && typeof parsedJson === 'object' && 'channels' in parsedJson) {
-        const channels = (parsedJson as { channels?: unknown }).channels;
-        if (Array.isArray(channels)) {
-          for (const item of channels) {
-            if (item && typeof item === 'object' && 'name' in item && 'topic' in item) {
-              entries.push({
-                name: String((item as { name: unknown }).name).trim(),
-                topic: String((item as { topic: unknown }).topic).trim(),
-              });
-            }
-          }
-          return entries;
-        }
       }
     } catch {
       // Fallback to line-based parsing
@@ -86,6 +103,7 @@ function parseImportEntries(rawText: string): Array<{ name: string; topic: strin
 
   const results: Array<{ name: string; topic: string }> = [];
   for (const rawLine of trimmed.split(/\r?\n/)) {
+    if (results.length >= MAX_IMPORT_ENTRIES) break;
     const line = rawLine.trim();
     if (!line || line.startsWith('#')) continue;
     const colonIdx = line.indexOf(':');
@@ -211,7 +229,7 @@ export function registerDashboardRoutes(
   getDiscordClient: () => Client | null
 ): void {
   // List all Discord guilds managed by the authenticated user
-  app.get('/api/dashboard/guilds', requireDiscordAuth, async (req: AuthenticatedRequest, res) => {
+  app.get('/api/dashboard/guilds', requireDiscordAuth, asyncRoute(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const session = req.discordSession!;
     await refreshSessionGuildsIfNeeded(session);
@@ -260,23 +278,27 @@ export function registerDashboardRoutes(
       botOnline: botReady,
       guilds: items,
     });
-  });
+  }));
 
   // Get full /settings state for one guild
-  app.get('/api/dashboard/guilds/:guildId', requireDiscordAuth, async (req: AuthenticatedRequest, res) => {
+  app.get('/api/dashboard/guilds/:guildId', requireDiscordAuth, asyncRoute(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const guild = await resolveAuthorizedBotGuild(req, res, getDiscordClient);
     if (!guild) return;
 
     res.json(await buildGuildDetailResponse(guild));
-  });
+  }));
 
   // Run /setup from the web dashboard
-  app.post('/api/dashboard/guilds/:guildId/setup', requireDiscordAuth, async (req: AuthenticatedRequest, res) => {
+  app.post('/api/dashboard/guilds/:guildId/setup', requireDiscordAuth, asyncRoute(async (req, res) => {
     const guild = await resolveAuthorizedBotGuild(req, res, getDiscordClient);
     if (!guild) return;
 
     const rawLocale = req.body?.locale === 'en' ? 'en' : 'fr';
+    if (req.body?.timezone !== undefined && typeof req.body.timezone !== 'string') {
+      res.status(400).json({ error: t(rawLocale, 'invalidTimezone', { tz: String(req.body.timezone) }) });
+      return;
+    }
     const rawTz = typeof req.body?.timezone === 'string' ? req.body.timezone.trim() : 'UTC';
     const wantRestoreRole = req.body?.restoreRole === true;
     if (!isValidTimeZone(rawTz)) {
@@ -345,16 +367,48 @@ export function registerDashboardRoutes(
             : 'Impossible d’initialiser Logoto sur Discord. Vérifiez les permissions du bot et réessayez.',
       });
     }
-  });
+  }));
 
   // Update timezone, language, and/or Logoto Restore role (/settings)
-  app.patch('/api/dashboard/guilds/:guildId/config', requireDiscordAuth, async (req: AuthenticatedRequest, res) => {
+  app.patch('/api/dashboard/guilds/:guildId/config', requireDiscordAuth, asyncRoute(async (req, res) => {
     const guild = await resolveAuthorizedBotGuild(req, res, getDiscordClient);
     if (!guild) return;
 
     const current = await getGuildConfig(guild);
+    if (req.body?.locale !== undefined && req.body.locale !== 'fr' && req.body.locale !== 'en') {
+      res.status(400).json({ error: 'Langue invalide (fr ou en).' });
+      return;
+    }
     const nextLocale: SupportedLocale =
       req.body?.locale === 'fr' || req.body?.locale === 'en' ? req.body.locale : current.locale;
+
+    let nextTz: string | undefined;
+    if (req.body?.timezone !== undefined) {
+      if (typeof req.body.timezone !== 'string') {
+        res.status(400).json({ error: t(nextLocale, 'invalidTimezone', { tz: String(req.body.timezone) }) });
+        return;
+      }
+      const candidate = req.body.timezone.trim();
+      if (!isValidTimeZone(candidate)) {
+        res.status(400).json({ error: t(nextLocale, 'invalidTimezone', { tz: candidate }) });
+        return;
+      }
+      nextTz = candidate;
+    }
+
+    const needsChannelPermsCheck =
+      nextTz !== undefined ||
+      Boolean(req.body?.locale) ||
+      req.body?.restoreRole === false ||
+      req.body?.syncRestoreRole === true;
+
+    if (needsChannelPermsCheck) {
+      const perms = await checkBotGuildPermissions(guild, nextLocale);
+      if (!perms.ok) {
+        res.status(403).json({ error: perms.embed.data.description ?? 'Permissions du bot manquantes.' });
+        return;
+      }
+    }
 
     try {
       let restoreSummary:
@@ -372,30 +426,6 @@ export function registerDashboardRoutes(
           syncedChannels: roleRes.syncedChannels,
           createdRole: roleRes.createdRole,
         };
-      }
-
-      const needsChannelPermsCheck =
-        req.body?.timezone !== undefined ||
-        Boolean(req.body?.locale) ||
-        req.body?.restoreRole === false ||
-        req.body?.syncRestoreRole === true;
-
-      if (needsChannelPermsCheck) {
-        const perms = await checkBotGuildPermissions(guild, nextLocale);
-        if (!perms.ok) {
-          res.status(403).json({ error: perms.embed.data.description ?? 'Permissions du bot manquantes.' });
-          return;
-        }
-      }
-
-      let nextTz: string | undefined;
-      if (typeof req.body?.timezone === 'string') {
-        const candidate = req.body.timezone.trim();
-        if (!isValidTimeZone(candidate)) {
-          res.status(400).json({ error: t(nextLocale, 'invalidTimezone', { tz: candidate }) });
-          return;
-        }
-        nextTz = candidate;
       }
 
       let configDeferred = false;
@@ -462,10 +492,10 @@ export function registerDashboardRoutes(
             : 'Échec de la mise à jour sur Discord. Vérifiez la hiérarchie des rôles et les permissions du bot.',
       });
     }
-  });
+  }));
 
   // Create or overwrite scheduled event (/settings -> Créer un événement)
-  app.post('/api/dashboard/guilds/:guildId/events', requireDiscordAuth, async (req: AuthenticatedRequest, res) => {
+  app.post('/api/dashboard/guilds/:guildId/events', requireDiscordAuth, asyncRoute(async (req, res) => {
     const guild = await resolveAuthorizedBotGuild(req, res, getDiscordClient);
     if (!guild) return;
 
@@ -509,13 +539,13 @@ export function registerDashboardRoutes(
       unchanged: Boolean(upsertResult.unchanged),
       syncAt: upsertResult.syncAt ?? null,
     });
-  });
+  }));
 
   // Edit event value or date/type (/settings -> Modifier / Supprimer)
   app.patch(
     '/api/dashboard/guilds/:guildId/events/:channelId',
     requireDiscordAuth,
-    async (req: AuthenticatedRequest, res) => {
+    asyncRoute(async (req, res) => {
       const guild = await resolveAuthorizedBotGuild(req, res, getDiscordClient);
       if (!guild) return;
 
@@ -594,14 +624,14 @@ export function registerDashboardRoutes(
         unchanged: Boolean(updated.unchanged),
         syncAt: updated.syncAt ?? null,
       });
-    }
+    })
   );
 
   // Delete event channel (/settings -> Supprimer)
   app.delete(
     '/api/dashboard/guilds/:guildId/events/:channelId',
     requireDiscordAuth,
-    async (req: AuthenticatedRequest, res) => {
+    asyncRoute(async (req, res) => {
       const guild = await resolveAuthorizedBotGuild(req, res, getDiscordClient);
       if (!guild) return;
 
@@ -625,14 +655,14 @@ export function registerDashboardRoutes(
 
       await guild.channels.fetch().catch(() => null);
       res.json(await buildGuildDetailResponse(guild));
-    }
+    })
   );
 
   // Export .txt (/settings -> Exporter)
   app.get(
     '/api/dashboard/guilds/:guildId/export',
     requireDiscordAuth,
-    async (req: AuthenticatedRequest, res) => {
+    asyncRoute(async (req, res) => {
       const guild = await resolveAuthorizedBotGuild(req, res, getDiscordClient);
       if (!guild) return;
 
@@ -643,7 +673,7 @@ export function registerDashboardRoutes(
       const lines: string[] = [
         '# Logoto Export',
         `# Created-At: ${createdAtIso}`,
-        `# Guild: ${guild.name} (${guild.id})`,
+        `# Guild: ${sanitizeExportSingleLine(guild.name)} (${guild.id})`,
         '# Format: nom_du_salon:sujet_du_salon',
       ];
 
@@ -658,7 +688,7 @@ export function registerDashboardRoutes(
       for (const ev of events) {
         const chName = buildEventChannelName(ev.type, ev.day, ev.month);
         lines.push(`# Channel ${chName} | Created-At: ${ev.channel.createdAt.toISOString()}`);
-        lines.push(`${chName}:${ev.value}`);
+        lines.push(`${chName}:${sanitizeExportSingleLine(ev.value)}`);
       }
 
       const fileDate = createdAtIso.slice(0, 10);
@@ -668,14 +698,14 @@ export function registerDashboardRoutes(
         `attachment; filename="logoto-export-${fileDate}.txt"`
       );
       res.send(lines.join('\n') + '\n');
-    }
+    })
   );
 
   // Import .txt (/settings -> Importer)
   app.post(
     '/api/dashboard/guilds/:guildId/import',
     requireDiscordAuth,
-    async (req: AuthenticatedRequest, res) => {
+    asyncRoute(async (req, res) => {
       const guild = await resolveAuthorizedBotGuild(req, res, getDiscordClient);
       if (!guild) return;
 
@@ -708,7 +738,7 @@ export function registerDashboardRoutes(
         deferred: importSummary.deferred > 0,
         syncAt: importSummary.nextSyncAt,
       });
-    }
+    })
   );
 
   // Direct image upload (to Discord #log-logoto or free third-party host)
@@ -922,7 +952,8 @@ export function registerDashboardRoutes(
       return { ext: 'jpg', mime: 'image/jpeg' };
     }
     // GIF: GIF87a / GIF89a
-    if (buf.subarray(0, 4).toString('ascii') === 'GIF8') {
+    const gifHeader = buf.subarray(0, 6).toString('ascii');
+    if (gifHeader === 'GIF87a' || gifHeader === 'GIF89a') {
       return { ext: 'gif', mime: 'image/gif' };
     }
     // WEBP: RIFF....WEBP
@@ -1316,8 +1347,8 @@ export function registerDashboardRoutes(
         }
 
         try {
-          const result = await uploadToThirdPartyHost(buf, safeFilename, detected.mime);
           recordUploadAttempt(session.user.id, 'thirdparty');
+          const result = await uploadToThirdPartyHost(buf, safeFilename, detected.mime);
           if (thirdPartyDedupeCache.size >= DEDUPE_MAX_ENTRIES) {
             const oldestKey = thirdPartyDedupeCache.keys().next().value;
             if (oldestKey) thirdPartyDedupeCache.delete(oldestKey);

@@ -17,12 +17,21 @@ export interface SettingsDraftSession {
 }
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_INTERACTION_SESSIONS = 2_000;
 
 const setupSessions = new Map<string, SetupSession>();
 const settingsSessions = new Map<string, SettingsDraftSession>();
 
 function keyFor(guildId: string, userId: string): string {
   return `${guildId}:${userId}`;
+}
+
+function evictOldestIfFull<V>(map: Map<string, V>): void {
+  while (map.size >= MAX_INTERACTION_SESSIONS) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
 }
 
 function pruneExpired(): void {
@@ -42,8 +51,10 @@ export function getSetupSession(guildId: string, userId: string): SetupSession |
 
 export function setSetupSession(guildId: string, userId: string, session: Omit<SetupSession, 'updatedAt'>): SetupSession {
   pruneExpired();
+  const key = keyFor(guildId, userId);
+  if (!setupSessions.has(key)) evictOldestIfFull(setupSessions);
   const next: SetupSession = { ...session, updatedAt: Date.now() };
-  setupSessions.set(keyFor(guildId, userId), next);
+  setupSessions.set(key, next);
   return next;
 }
 
@@ -62,11 +73,23 @@ export function setSettingsSession(
   session: Omit<SettingsDraftSession, 'updatedAt'>
 ): SettingsDraftSession {
   pruneExpired();
+  const key = keyFor(guildId, userId);
+  if (!settingsSessions.has(key)) evictOldestIfFull(settingsSessions);
   const next: SettingsDraftSession = { ...session, updatedAt: Date.now() };
-  settingsSessions.set(keyFor(guildId, userId), next);
+  settingsSessions.set(key, next);
   return next;
 }
 
 export function clearSettingsSession(guildId: string, userId: string): void {
   settingsSessions.delete(keyFor(guildId, userId));
+}
+
+export function clearGuildSessions(guildId: string): void {
+  const prefix = `${guildId}:`;
+  for (const key of setupSessions.keys()) {
+    if (key.startsWith(prefix)) setupSessions.delete(key);
+  }
+  for (const key of settingsSessions.keys()) {
+    if (key.startsWith(prefix)) settingsSessions.delete(key);
+  }
 }

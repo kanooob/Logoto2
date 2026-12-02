@@ -224,7 +224,9 @@ async function finalizeSetup(guild: Guild, locale: SupportedLocale, timezone: st
     lastRunDate: initialLastRunDate,
   });
 
-  const topic = formatConfigTopic(updated.timezone, updated.locale);
+  const topic = formatConfigTopic(updated.timezone, updated.locale, {
+    restoreRole: updated.restoreRoleEnabled,
+  });
   const summaryEmbed = new EmbedBuilder()
     .setColor(PRIMARY_COLOR)
     .setTitle(t(updated.locale, 'pinnedSummaryTitle'))

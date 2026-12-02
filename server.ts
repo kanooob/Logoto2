@@ -17,6 +17,12 @@ import { BOT_VERSION } from './src/shared/version.js';
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  next();
+});
 app.use(express.json({ limit: '1mb' }));
 
 const port = Number(process.env.PORT) || 3000;
@@ -212,6 +218,10 @@ app.get('/sitemap.xml', (req, res) => {
 registerDiscordAuthRoutes(app, () => discordClient);
 registerDashboardRoutes(app, () => discordClient);
 
+app.all(['/api/*', '/auth/*'], (_req, res) => {
+  res.status(404).json({ error: 'Route introuvable.' });
+});
+
 async function setupFrontend(): Promise<void> {
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
@@ -242,9 +252,13 @@ async function bootstrap(): Promise<void> {
 
   const server = app.listen(port, host, () => {
     console.log(`[Logoto] Web & keep-alive HTTP server listening on ${host}:${port}`);
-    void startDiscordBot().then((client) => {
-      discordClient = client;
-    });
+    void startDiscordBot()
+      .then((client) => {
+        discordClient = client;
+      })
+      .catch((err) => {
+        console.error('[Logoto] Failed to start Discord bot:', err);
+      });
   });
 
   server.on('error', (err) => {

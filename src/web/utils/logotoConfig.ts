@@ -195,6 +195,20 @@ export function isValidServerName(raw: string): boolean {
   return trimmed.length >= 2 && trimmed.length <= 100;
 }
 
+const RESERVED_CLIENT_SUFFIXES = [
+  '.local',
+  '.localhost',
+  '.internal',
+  '.arpa',
+  '.lan',
+  '.home',
+  '.corp',
+  '.localdomain',
+  '.test',
+  '.example',
+  '.invalid',
+];
+
 export function isSafeImageUrl(raw: string): boolean {
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 1000) return false;
@@ -212,19 +226,42 @@ export function isSafeImageUrl(raw: string): boolean {
 
   const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
   if (!host || host === 'localhost') return false;
-  if (
-    host.startsWith('127.') ||
-    host.startsWith('10.') ||
-    host.startsWith('192.168.') ||
-    host.startsWith('169.254.') ||
-    host === '0.0.0.0' ||
-    host.endsWith('.local') ||
-    host.endsWith('.internal') ||
-    host.endsWith('.localhost')
-  ) {
+  if (host.startsWith('[') || host.includes(':')) return false;
+
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4Match) {
+    const [a, b, c] = ipv4Match.slice(1).map(Number);
+    if (
+      a > 255 ||
+      b > 255 ||
+      c > 255 ||
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 0 && (c === 0 || c === 2)) ||
+      (a === 192 && b === 168) ||
+      (a === 198 && (b === 18 || b === 19)) ||
+      (a === 198 && b === 51 && c === 100) ||
+      (a === 203 && b === 0 && c === 113) ||
+      a >= 224
+    ) {
+      return false;
+    }
+  }
+
+  if (RESERVED_CLIENT_SUFFIXES.some((suffix) => host.endsWith(suffix))) {
     return false;
   }
   if (!host.includes('.')) return false;
+
+  const labels = host.split('.');
+  if (labels.some((label) => !label || label.length > 63)) return false;
+  const tld = labels[labels.length - 1];
+  if (/^\d+$/.test(tld) || /^0x[0-9a-f]+$/i.test(tld)) return false;
+
   return true;
 }
 
@@ -236,19 +273,24 @@ export function sortEvents(events: ScheduledEventItem[]): ScheduledEventItem[] {
   });
 }
 
+function sanitizeExportSingleLine(raw: string): string {
+  return raw.replace(/[\r\n]+/g, ' ').trim();
+}
+
 export function buildLogotoExportText(state: DashboardWorkspaceState): string {
   const nowIso = new Date().toISOString();
+  const safeGuild = sanitizeExportSingleLine(state.serverName) || 'Mon Serveur';
   const lines: string[] = [
     '# Logoto Export',
     `# Created-At: ${nowIso}`,
-    `# Guild: ${state.serverName.trim() || 'Mon Serveur'}`,
+    `# Guild: ${safeGuild}`,
     '# Format: nom_du_salon:sujet_du_salon',
     `log-logoto:tz=${state.timezone};lang=${state.botLocale}`,
   ];
 
   for (const ev of sortEvents(state.events)) {
     const chName = buildEventChannelName(ev.type, ev.day, ev.month);
-    lines.push(`${chName}:${ev.value.trim()}`);
+    lines.push(`${chName}:${sanitizeExportSingleLine(ev.value)}`);
   }
 
   return lines.join('\n') + '\n';

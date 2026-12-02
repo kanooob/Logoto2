@@ -88,27 +88,40 @@ function getHeaderHostOrigin(req: Request): string {
   return normalizeDomainOrigin(`${proto}://${rawHost}`);
 }
 
-function isTrustedDynamicOrigin(candidateOrigin: string, req: Request): boolean {
+export function isTrustedRequestOrigin(candidateOrigin: string, req: Request): boolean {
   if (!candidateOrigin) return false;
   try {
     const parsed = new URL(candidateOrigin);
-    const appUrlOrigin = normalizeDomainOrigin(process.env.APP_URL);
-    if (appUrlOrigin && parsed.origin === appUrlOrigin) return true;
+    const configuredCandidates = [
+      process.env.DOMAIN,
+      process.env.APP_URL,
+      process.env.WEBSITE_URL,
+      process.env.SITE_URL,
+    ];
+    for (const raw of configuredCandidates) {
+      const configuredOrigin = normalizeDomainOrigin(raw);
+      if (configuredOrigin && parsed.origin === configuredOrigin) {
+        return true;
+      }
+    }
 
     const headerHostOrigin = getHeaderHostOrigin(req);
-    if (headerHostOrigin && parsed.origin === headerHostOrigin) return true;
-
-    // Allow AI Studio preview & shared containers (.run.app) over HTTPS
-    if (parsed.protocol === 'https:' && parsed.hostname.endsWith('.run.app')) {
+    if (headerHostOrigin && parsed.origin === headerHostOrigin) {
       return true;
     }
 
-    // Allow localhost in development
-    if (
-      parsed.hostname === 'localhost' ||
-      parsed.hostname === '127.0.0.1'
-    ) {
-      return true;
+    // Allow localhost/127.0.0.1/<port> variations only when the request itself came from a local host
+    if (headerHostOrigin) {
+      const headerHost = new URL(headerHostOrigin).hostname;
+      const isRequestLocal =
+        headerHost === 'localhost' || headerHost === '127.0.0.1' || headerHost === '[::1]';
+      const isCandidateLocal =
+        parsed.hostname === 'localhost' ||
+        parsed.hostname === '127.0.0.1' ||
+        parsed.hostname === '[::1]';
+      if (isRequestLocal && isCandidateLocal) {
+        return true;
+      }
     }
   } catch {
     return false;
@@ -124,14 +137,14 @@ export function getSiteOriginFromRequest(req?: Request): string {
     const queryOriginRaw =
       typeof req.query?.origin === 'string' ? req.query.origin : undefined;
     const queryOrigin = normalizeDomainOrigin(queryOriginRaw);
-    if (queryOrigin && isTrustedDynamicOrigin(queryOrigin, req)) {
+    if (queryOrigin && isTrustedRequestOrigin(queryOrigin, req)) {
       return queryOrigin;
     }
 
     const headerOriginRaw =
       typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
     const headerOrigin = normalizeDomainOrigin(headerOriginRaw);
-    if (headerOrigin && isTrustedDynamicOrigin(headerOrigin, req)) {
+    if (headerOrigin && isTrustedRequestOrigin(headerOrigin, req)) {
       return headerOrigin;
     }
   }

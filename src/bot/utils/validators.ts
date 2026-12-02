@@ -89,15 +89,22 @@ function isPrivateOrReservedIpv6(rawIp: string): boolean {
 
   const first = nums[0];
   const second = nums[1];
-  const allZeroExceptLast = nums.slice(0, 7).every((n) => n === 0);
-  if (allZeroExceptLast && (nums[7] === 0 || nums[7] === 1)) return true; // :: / ::1
+  const allZeroPrefix6 = nums.slice(0, 6).every((n) => n === 0);
+  if (allZeroPrefix6) {
+    // Reject ::, ::1, and deprecated IPv4-compatible IPv6 addresses (e.g. ::127.0.0.1 -> ::7f00:1)
+    return true;
+  }
   if ((first & 0xfe00) === 0xfc00) return true; // ULA fc00::/7 (includes fd00::/8)
   if ((first & 0xffc0) === 0xfe80) return true; // Link-local fe80::/10
   if ((first & 0xffc0) === 0xfec0) return true; // Deprecated site-local fec0::/10
   if ((first & 0xff00) === 0xff00) return true; // Multicast ff00::/8
   if (first === 0x0100 && second === 0) return true; // Discard 100::/64
+  if (first === 0x2001 && second === 0x0000) return true; // Teredo 2001::/32
   if (first === 0x2001 && second === 0x0db8) return true; // Documentation 2001:db8::/32
   if (first === 0x2002) return true; // 6to4 relay (can embed private IPv4)
+  if (first === 0x0064 && second === 0xff9b && (nums[2] === 0 || nums[2] === 1)) {
+    return true; // NAT64 well-known / local-use
+  }
 
   return false;
 }

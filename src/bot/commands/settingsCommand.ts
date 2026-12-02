@@ -69,16 +69,33 @@ import {
 const EVENT_TYPES: readonly EventType[] = ['l', 'n', 'b', 'i'];
 const PAGE_SIZE = 25;
 const MAX_IMPORT_BYTES = 512 * 1024;
+const MAX_IMPORT_ENTRIES = 500;
 const ALLOWED_DISCORD_CDN_HOSTS = new Set(['cdn.discordapp.com', 'media.discordapp.net']);
 
 function withVersionFooter(embed: EmbedBuilder): EmbedBuilder {
   return embed.setFooter({ text: BOT_FOOTER_TEXT });
 }
 
+function sanitizeExportSingleLine(raw: string): string {
+  return raw.replace(/[\r\n]+/g, ' ').trim();
+}
+
 const activeImportCollectors = new Map<string, MessageCollector>();
 
 function importKey(guildId: string, userId: string): string {
   return `${guildId}:${userId}`;
+}
+
+export function clearGuildImportCollectors(guildId: string): void {
+  const prefix = `${guildId}:`;
+  for (const [key, collector] of activeImportCollectors.entries()) {
+    if (key.startsWith(prefix)) {
+      activeImportCollectors.delete(key);
+      if (!collector.ended) {
+        collector.stop('guild_left');
+      }
+    }
+  }
 }
 
 async function buildMainSettingsPayload(guild: Guild, fallbackLocale?: SupportedLocale) {
@@ -637,30 +654,28 @@ function parseImportEntries(rawText: string): Array<{ name: string; topic: strin
     try {
       const parsedJson = JSON.parse(trimmed) as unknown;
       const entries: Array<{ name: string; topic: string }> = [];
-      if (Array.isArray(parsedJson)) {
-        for (const item of parsedJson) {
+      const list = Array.isArray(parsedJson)
+        ? parsedJson
+        : parsedJson && typeof parsedJson === 'object' && 'channels' in parsedJson
+          ? (parsedJson as { channels?: unknown }).channels
+          : null;
+
+      if (Array.isArray(list)) {
+        for (const item of list) {
+          if (entries.length >= MAX_IMPORT_ENTRIES) break;
           if (item && typeof item === 'object' && 'name' in item && 'topic' in item) {
-            entries.push({
-              name: String((item as { name: unknown }).name).trim(),
-              topic: String((item as { topic: unknown }).topic).trim(),
-            });
+            const rawName = (item as { name: unknown }).name;
+            const rawTopic = (item as { topic: unknown }).topic;
+            if (typeof rawName === 'string' && typeof rawTopic === 'string') {
+              const name = rawName.trim();
+              const topic = rawTopic.trim();
+              if (name && topic) {
+                entries.push({ name, topic });
+              }
+            }
           }
         }
         return entries;
-      }
-      if (parsedJson && typeof parsedJson === 'object' && 'channels' in parsedJson) {
-        const channels = (parsedJson as { channels?: unknown }).channels;
-        if (Array.isArray(channels)) {
-          for (const item of channels) {
-            if (item && typeof item === 'object' && 'name' in item && 'topic' in item) {
-              entries.push({
-                name: String((item as { name: unknown }).name).trim(),
-                topic: String((item as { topic: unknown }).topic).trim(),
-              });
-            }
-          }
-          return entries;
-        }
       }
     } catch {
       // Fallback to line-based channel:topic parsing
@@ -669,6 +684,7 @@ function parseImportEntries(rawText: string): Array<{ name: string; topic: strin
 
   const results: Array<{ name: string; topic: string }> = [];
   for (const rawLine of trimmed.split(/\r?\n/)) {
+    if (results.length >= MAX_IMPORT_ENTRIES) break;
     const line = rawLine.trim();
     if (!line || line.startsWith('#')) continue;
     const colonIdx = line.indexOf(':');
@@ -954,7 +970,7 @@ export async function handleSettingsInteraction(
       const lines: string[] = [
         '# Logoto Export',
         `# Created-At: ${createdAtIso}`,
-        `# Guild: ${guild.name} (${guild.id})`,
+        `# Guild: ${sanitizeExportSingleLine(guild.name)} (${guild.id})`,
         '# Format: nom_du_salon:sujet_du_salon',
       ];
 
@@ -974,7 +990,7 @@ export async function handleSettingsInteraction(
         const chName = buildEventChannelName(ev.type, ev.day, ev.month);
         const chCreatedAt = ev.channel.createdAt.toISOString();
         lines.push(`# Channel ${chName} | Created-At: ${chCreatedAt}`);
-        lines.push(`${chName}:${ev.value}`);
+        lines.push(`${chName}:${sanitizeExportSingleLine(ev.value)}`);
         exportedCount += 1;
       }
 
@@ -1078,12 +1094,17 @@ export async function handleSettingsInteraction(
             throw new Error('Untrusted attachment URL');
           }
 
-          const resp = await fetch(parsedUrl.toString());
+          const resp = await fetch(parsedUrl.toString(), {
+            signal: AbortSignal.timeout(15_000),
+          });
           if (!resp.ok) {
             throw new Error(`HTTP ${resp.status}`);
           }
 
           const rawText = await resp.text();
+          if (Buffer.byteLength(rawText, 'utf8') > MAX_IMPORT_BYTES) {
+            throw new Error('Import file exceeds size limit');
+          }
           const entries = parseImportEntries(rawText);
 
           if (entries.length === 0) {
@@ -1243,7 +1264,9 @@ export async function handleSettingsInteraction(
     if (cid.startsWith('settings:event_edit_value_btn:')) {
       const channelId = cid.split(':')[2];
       const ch = guild.channels.cache.get(channelId);
-      const parsed = ch ? parseEventChannelName(ch.name) : null;
+      const pending = ch ? getPendingChannelMeta(ch.id) : null;
+      const effectiveName = pending?.name ?? ch?.name ?? '';
+      const parsed = effectiveName ? parseEventChannelName(effectiveName) : null;
       if (!ch || !parsed || !('topic' in ch)) {
         await interaction.reply({ content: t(locale, 'sessionExpired'), flags: MessageFlags.Ephemeral });
         return true;
@@ -1255,7 +1278,7 @@ export async function handleSettingsInteraction(
           locale,
           chName,
           parsed.type,
-          ch.topic ?? ''
+          (pending?.topic ?? ch.topic ?? '').trim()
         )
       );
       return true;
@@ -1264,7 +1287,9 @@ export async function handleSettingsInteraction(
     if (cid.startsWith('settings:event_edit_dt_btn:')) {
       const channelId = cid.split(':')[2];
       const ch = guild.channels.cache.get(channelId);
-      const parsed = ch ? parseEventChannelName(ch.name) : null;
+      const pending = ch ? getPendingChannelMeta(ch.id) : null;
+      const effectiveName = pending?.name ?? ch?.name ?? '';
+      const parsed = effectiveName ? parseEventChannelName(effectiveName) : null;
       if (!ch || !parsed) {
         await interaction.update(await buildMainSettingsPayload(guild, locale));
         return true;
@@ -1286,7 +1311,9 @@ export async function handleSettingsInteraction(
     if (cid.startsWith('settings:editdt_day_btn:')) {
       const channelId = cid.split(':')[2];
       const ch = guild.channels.cache.get(channelId);
-      const parsed = ch ? parseEventChannelName(ch.name) : null;
+      const pending = ch ? getPendingChannelMeta(ch.id) : null;
+      const effectiveName = pending?.name ?? ch?.name ?? '';
+      const parsed = effectiveName ? parseEventChannelName(effectiveName) : null;
       const existing = getSettingsSession(guild.id, userId);
 
       const currentDay = existing?.day ?? parsed?.day;
@@ -1363,12 +1390,13 @@ export async function handleSettingsInteraction(
         await interaction.update(await buildMainSettingsPayload(guild, locale));
         return true;
       }
+      const effectiveName = getPendingChannelMeta(ch.id)?.name ?? ch.name;
 
       const embed = withVersionFooter(
         new EmbedBuilder()
           .setColor(0xed4245)
           .setTitle(t(locale, 'deleteConfirmTitle'))
-          .setDescription(t(locale, 'deleteConfirmDesc', { channelName: ch.name, channel: `<#${ch.id}>` }))
+          .setDescription(t(locale, 'deleteConfirmDesc', { channelName: effectiveName, channel: `<#${ch.id}>` }))
       );
 
       const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
@@ -1389,7 +1417,7 @@ export async function handleSettingsInteraction(
     if (cid.startsWith('settings:event_delete_confirm:')) {
       const channelId = cid.split(':')[2];
       const ch = guild.channels.cache.get(channelId);
-      const oldName = ch?.name ?? channelId;
+      const oldName = (ch ? getPendingChannelMeta(ch.id)?.name ?? ch.name : null) ?? channelId;
 
       await interaction.deferUpdate();
       await deleteEvent(guild, channelId);
@@ -1466,8 +1494,9 @@ export async function handleSettingsInteraction(
       });
 
       const ch = guild.channels.cache.get(current.targetChannelId);
+      const effectiveOldName = (ch ? getPendingChannelMeta(ch.id)?.name ?? ch.name : null) ?? 'event';
       await interaction.update(
-        buildEditDateTypePayload(guild, locale, current.targetChannelId, ch?.name ?? 'event', next)
+        buildEditDateTypePayload(guild, locale, current.targetChannelId, effectiveOldName, next)
       );
       return true;
     }
@@ -1550,7 +1579,8 @@ export async function handleSettingsInteraction(
       }
 
       const ch = guild.channels.cache.get(channelId);
-      const parsedChannel = ch ? parseEventChannelName(ch.name) : null;
+      const effectiveName = ch ? getPendingChannelMeta(ch.id)?.name ?? ch.name : '';
+      const parsedChannel = effectiveName ? parseEventChannelName(effectiveName) : null;
       const current = getSettingsSession(guild.id, userId);
       const targetMonth = current?.month ?? parsedChannel?.month;
 
@@ -1576,7 +1606,7 @@ export async function handleSettingsInteraction(
 
       await interaction.deferUpdate();
       await interaction.editReply(
-        buildEditDateTypePayload(guild, locale, channelId, ch?.name ?? 'event', next)
+        buildEditDateTypePayload(guild, locale, channelId, effectiveName || 'event', next)
       );
       return true;
     }
@@ -1647,7 +1677,8 @@ export async function handleSettingsInteraction(
     if (cid.startsWith('settings:event_edit_value_modal:')) {
       const channelId = cid.split(':')[2];
       const ch = guild.channels.cache.get(channelId);
-      const parsed = ch ? parseEventChannelName(ch.name) : null;
+      const effectiveName = ch ? getPendingChannelMeta(ch.id)?.name ?? ch.name : '';
+      const parsed = effectiveName ? parseEventChannelName(effectiveName) : null;
       if (!ch || !parsed) {
         await interaction.reply({ content: t(locale, 'sessionExpired'), flags: MessageFlags.Ephemeral });
         return true;

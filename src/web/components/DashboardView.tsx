@@ -174,6 +174,7 @@ export function DashboardView({ locale }: DashboardViewProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const imageUploadInputRef = useRef<HTMLInputElement | null>(null);
   const eventFormRef = useRef<HTMLFormElement | null>(null);
+  const latestDetailReqRef = useRef(0);
 
   // Auth state (Bearer token stored strictly in React memory, never localStorage)
   const [authToken, setAuthToken] = useState<string | null>(null);
@@ -299,6 +300,7 @@ export function DashboardView({ locale }: DashboardViewProps) {
 
   const loadGuildDetail = useCallback(
     async (guildId: string) => {
+      const reqSeq = ++latestDetailReqRef.current;
       setDetailLoading(true);
       setDetail((prev) => (prev?.guild.id === guildId ? prev : null));
       setFormOpen(false);
@@ -307,8 +309,10 @@ export function DashboardView({ locale }: DashboardViewProps) {
       setPendingTimezone(null);
       try {
         const res = await apiFetch(`/api/dashboard/guilds/${encodeURIComponent(guildId)}`);
+        if (latestDetailReqRef.current !== reqSeq) return;
         if (!res.ok) {
           const errData = (await res.json().catch(() => ({}))) as { error?: string; botMissing?: boolean };
+          if (latestDetailReqRef.current !== reqSeq) return;
           if (!errData.botMissing) {
             setBannerMsg({
               kind: 'err',
@@ -318,6 +322,7 @@ export function DashboardView({ locale }: DashboardViewProps) {
           return;
         }
         const data = (await res.json()) as GuildDetail;
+        if (latestDetailReqRef.current !== reqSeq) return;
         setDetail(data);
         setCustomTzInput(data.config.timezone);
         setGuilds((prev) => {
@@ -342,12 +347,15 @@ export function DashboardView({ locale }: DashboardViewProps) {
           return changed ? next : prev;
         });
       } catch {
+        if (latestDetailReqRef.current !== reqSeq) return;
         setBannerMsg({
           kind: 'err',
           text: isFr ? 'Erreur réseau lors du chargement du serveur.' : 'Network error loading server.',
         });
       } finally {
-        setDetailLoading(false);
+        if (latestDetailReqRef.current === reqSeq) {
+          setDetailLoading(false);
+        }
       }
     },
     [apiFetch, isFr]
@@ -395,9 +403,7 @@ export function DashboardView({ locale }: DashboardViewProps) {
       const configuredOrigin = authConfig?.siteOrigin || '';
       const isAllowedOrigin =
         origin === window.location.origin ||
-        (configuredOrigin && origin === configuredOrigin) ||
-        origin.endsWith('.run.app') ||
-        origin.includes('localhost');
+        Boolean(configuredOrigin && origin === configuredOrigin);
       if (!isAllowedOrigin) return;
 
       if (event.data?.type === 'OAUTH_AUTH_ERROR') {
@@ -412,7 +418,10 @@ export function DashboardView({ locale }: DashboardViewProps) {
           if (exchangeCode) {
             const exRes = await fetch('/api/auth/exchange', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Requested-With': 'LogotoDashboard',
+              },
               credentials: 'include',
               body: JSON.stringify({ exchangeCode }),
             });

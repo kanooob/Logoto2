@@ -35,6 +35,13 @@ const pendingAutoDateKeyByGuild = new Map<string, string>();
 const refreshedAttachmentCache = new Map<string, { url: string; expiresAt: number }>();
 const inFlightAttachmentRefreshes = new Map<string, Promise<string>>();
 
+export function clearGuildSchedulerState(guildId: string): void {
+  lastTriggeredByGuild.delete(guildId);
+  retryStateByGuild.delete(guildId);
+  pendingAutoDateKeyByGuild.delete(guildId);
+  inFlightGuilds.delete(guildId);
+}
+
 let intervalHandle: NodeJS.Timeout | null = null;
 let cycleInProgress = false;
 let lastHealthReportAt = 0;
@@ -524,6 +531,7 @@ export function startScheduler(client: Client): void {
   intervalHandle = setInterval(() => {
     void runScheduledCycle(client);
   }, SCHEDULER_INTERVAL_MS);
+  intervalHandle.unref?.();
 }
 
 export function stopScheduler(): void {

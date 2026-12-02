@@ -52,11 +52,11 @@ export function parseEventChannelName(name: string): EventChannelParts | null {
   };
 }
 
-function getEffectiveChannelName(channel: TextChannel): string {
+export function getEffectiveChannelName(channel: TextChannel): string {
   return (getPendingChannelMeta(channel.id)?.name ?? channel.name).trim().toLowerCase();
 }
 
-function getEffectiveChannelTopic(channel: TextChannel): string {
+export function getEffectiveChannelTopic(channel: TextChannel): string {
   return (getPendingChannelMeta(channel.id)?.topic ?? channel.topic ?? '').trim();
 }
 
@@ -89,7 +89,12 @@ export async function listEvents(guild: Guild): Promise<EventRecord[]> {
   events.sort((a, b) => {
     if (a.month !== b.month) return a.month - b.month;
     if (a.day !== b.day) return a.day - b.day;
-    return TYPE_SORT_ORDER[a.type] - TYPE_SORT_ORDER[b.type];
+    const typeDiff = TYPE_SORT_ORDER[a.type] - TYPE_SORT_ORDER[b.type];
+    if (typeDiff !== 0) return typeDiff;
+    if (a.channel.rawPosition !== b.channel.rawPosition) {
+      return a.channel.rawPosition - b.channel.rawPosition;
+    }
+    return a.channel.id.localeCompare(b.channel.id);
   });
 
   return events;
@@ -113,7 +118,10 @@ export async function upsertEvent(
           ch.parentId === category.id &&
           getEffectiveChannelName(ch) === channelName
       ).values()
-    );
+    ).sort((a, b) => {
+      if (a.rawPosition !== b.rawPosition) return a.rawPosition - b.rawPosition;
+      return a.id.localeCompare(b.id);
+    });
 
   const matching = findMatching();
 

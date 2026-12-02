@@ -1,5 +1,9 @@
 # Changelog
 
+## [2.1.1] - 2026-12-01 (Patch)
+
+- Sécurisation OAuth2/SSRF/Express et corrections de logique
+
 ## [2.1.0] - 2026-11-30 (Mineur)
 
 - Ajout de la gouvernance SemVer (`AGENTS.md`), centralisation de la version dans `src/shared/version.ts` avec script `version:bump`, et affichage synchronisé dans le pied de page du site web et les footers Discord `/about` et `/settings`.

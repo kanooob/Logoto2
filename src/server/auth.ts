@@ -4,6 +4,8 @@ import type { Express, NextFunction, Request, Response } from 'express';
 import {
   buildSiteUrls,
   getSiteOriginFromRequest,
+  isTrustedRequestOrigin,
+  normalizeDomainOrigin,
   normalizeSiteLocale,
   type SiteLocale,
 } from './siteDomain.js';
@@ -42,6 +44,13 @@ const STATE_TTL_MS = 10 * 60 * 1000;
 const EXCHANGE_TTL_MS = 60 * 1000;
 const GUILD_REFRESH_TTL_MS = 30 * 1000;
 
+const MAX_PENDING_STATES = 5_000;
+const MAX_PENDING_EXCHANGES = 5_000;
+const MAX_SESSIONS = 10_000;
+const AUTH_RATE_WINDOW_MS = 60_000;
+const AUTH_URL_RATE_MAX = 30;
+const AUTH_EXCHANGE_RATE_MAX = 20;
+
 const RUNTIME_SESSION_SECRET =
   process.env.SESSION_SECRET?.trim() ||
   process.env.CONFIG_SIGNING_SECRET?.trim() ||
@@ -53,9 +62,37 @@ const pendingStates = new Map<
 >();
 const pendingExchanges = new Map<string, { sessionId: string; expiresAt: number }>();
 const sessions = new Map<string, DiscordSession>();
+const authIpTimestamps = new Map<string, number[]>();
 
 const ADMIN_BIT = 0x8n;
 const MANAGE_GUILD_BIT = 0x20n;
+
+function evictOldestIfFull<K, V>(map: Map<K, V>, maxSize: number): void {
+  while (map.size >= maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function checkAuthRateLimit(req: Request, bucket: string, maxRequests: number): boolean {
+  const ip = (req.ip || req.socket.remoteAddress || 'unknown').trim();
+  const key = `${bucket}:${ip}`;
+  const now = Date.now();
+  const cutoff = now - AUTH_RATE_WINDOW_MS;
+  const recent = (authIpTimestamps.get(key) ?? []).filter((ts) => ts > cutoff);
+  if (recent.length >= maxRequests) {
+    authIpTimestamps.set(key, recent);
+    return false;
+  }
+  recent.push(now);
+  if (authIpTimestamps.size >= 10_000 && !authIpTimestamps.has(key)) {
+    const oldest = authIpTimestamps.keys().next().value;
+    if (oldest !== undefined) authIpTimestamps.delete(oldest);
+  }
+  authIpTimestamps.set(key, recent);
+  return true;
+}
 
 function cleanupExpiredMaps(): void {
   const now = Date.now();
@@ -67,6 +104,12 @@ function cleanupExpiredMaps(): void {
   }
   for (const [k, v] of sessions.entries()) {
     if (v.expiresAt <= now) sessions.delete(k);
+  }
+  const rateCutoff = now - AUTH_RATE_WINDOW_MS;
+  for (const [k, list] of authIpTimestamps.entries()) {
+    const kept = list.filter((ts) => ts > rateCutoff);
+    if (kept.length === 0) authIpTimestamps.delete(k);
+    else authIpTimestamps.set(k, kept);
   }
 }
 
@@ -114,7 +157,12 @@ function parseCookies(header?: string): Record<string, string> {
     if (eq <= 0) continue;
     const key = pair.slice(0, eq).trim();
     const val = pair.slice(eq + 1).trim();
-    if (key) out[key] = decodeURIComponent(val);
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      out[key] = val;
+    }
   }
   return out;
 }
@@ -172,8 +220,14 @@ async function fetchDiscordUserAndGuilds(
 ): Promise<{ user: DiscordUserProfile; guilds: DiscordOAuthGuild[] }> {
   const headers = { Authorization: `Bearer ${accessToken}` };
   const [userRes, guildsRes] = await Promise.all([
-    fetch('https://discord.com/api/v10/users/@me', { headers }),
-    fetch('https://discord.com/api/v10/users/@me/guilds', { headers }),
+    fetch('https://discord.com/api/v10/users/@me', {
+      headers,
+      signal: AbortSignal.timeout(15_000),
+    }),
+    fetch('https://discord.com/api/v10/users/@me/guilds', {
+      headers,
+      signal: AbortSignal.timeout(15_000),
+    }),
   ]);
 
   if (!userRes.ok) {
@@ -211,6 +265,7 @@ export async function refreshSessionGuildsIfNeeded(session: DiscordSession): Pro
   try {
     const res = await fetch('https://discord.com/api/v10/users/@me/guilds', {
       headers: { Authorization: `Bearer ${session.accessToken}` },
+      signal: AbortSignal.timeout(12_000),
     });
     if (res.ok) {
       const rawGuilds = (await res.json()) as DiscordOAuthGuild[];
@@ -224,6 +279,13 @@ export async function refreshSessionGuildsIfNeeded(session: DiscordSession): Pro
   }
 }
 
+function hasTrustedOriginHeader(req: Request): boolean {
+  const originHeader =
+    typeof req.headers.origin === 'string' ? normalizeDomainOrigin(req.headers.origin) : '';
+  if (!originHeader) return true;
+  return isTrustedRequestOrigin(originHeader, req);
+}
+
 export function requireDiscordAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
   const session = extractSessionFromRequest(req);
   if (!session) {
@@ -235,8 +297,8 @@ export function requireDiscordAuth(req: AuthenticatedRequest, res: Response, nex
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     const hasBearer = Boolean(req.headers.authorization?.startsWith('Bearer '));
     const hasCustomHeader = req.headers['x-requested-with'] === 'LogotoDashboard';
-    if (!hasBearer && !hasCustomHeader) {
-      res.status(403).json({ error: 'En-tête de sécurité manquant.' });
+    if ((!hasBearer && !hasCustomHeader) || !hasTrustedOriginHeader(req)) {
+      res.status(403).json({ error: 'En-tête ou origine de sécurité invalide.' });
       return;
     }
   }
@@ -273,6 +335,11 @@ export function registerDiscordAuthRoutes(
 
   app.get('/api/auth/discord/url', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
+    if (!checkAuthRateLimit(req, 'oauth-url', AUTH_URL_RATE_MAX)) {
+      res.status(429).json({ error: 'Trop de tentatives de connexion. Réessayez dans une minute.' });
+      return;
+    }
+
     const client = getDiscordClient();
     const clientId = process.env.CLIENT_ID?.trim() || client?.user?.id || '';
     const clientSecret = process.env.CLIENT_SECRET?.trim() || '';
@@ -289,6 +356,8 @@ export function registerDiscordAuthRoutes(
     );
     const redirectUri = getRedirectUri(req);
     const state = randomBytes(24).toString('base64url');
+    cleanupExpiredMaps();
+    evictOldestIfFull(pendingStates, MAX_PENDING_STATES);
     pendingStates.set(state, {
       redirectUri,
       locale,
@@ -318,11 +387,20 @@ export function registerDiscordAuthRoutes(
     if (state) pendingStates.delete(state);
 
     const targetLocale: SiteLocale = pending?.locale ?? 'fr';
-    const dashboardUrl = buildSiteUrls(getAppBaseUrl(req), targetLocale).dashboard;
+    let targetOrigin = getAppBaseUrl(req);
+    if (pending?.redirectUri) {
+      try {
+        targetOrigin = new URL(pending.redirectUri).origin;
+      } catch {
+        // Fallback to getAppBaseUrl(req)
+      }
+    }
+    const dashboardUrl = buildSiteUrls(targetOrigin, targetLocale).dashboard;
     const safeDashboardUrlJson = JSON.stringify(dashboardUrl).replace(/</g, '\\u003c');
+    const safeTargetOriginJson = JSON.stringify(targetOrigin).replace(/</g, '\\u003c');
 
     if (errorParam) {
-      res.status(400).send(`<!doctype html><html><body style="background:#36393f;color:#F2F3F5;font-family:sans-serif;padding:32px;"><p>Connexion Discord annulée.</p><script>if(window.opener){window.opener.postMessage({type:'OAUTH_AUTH_ERROR'},'*');window.close();}else{window.location.href=${safeDashboardUrlJson};}</script></body></html>`);
+      res.status(400).send(`<!doctype html><html><body style="background:#36393f;color:#F2F3F5;font-family:sans-serif;padding:32px;"><p>Connexion Discord annulée.</p><script>if(window.opener){window.opener.postMessage({type:'OAUTH_AUTH_ERROR'},${safeTargetOriginJson});window.close();}else{window.location.href=${safeDashboardUrlJson};}</script></body></html>`);
       return;
     }
 
@@ -353,6 +431,7 @@ export function registerDiscordAuthRoutes(
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: tokenBody.toString(),
+        signal: AbortSignal.timeout(15_000),
       });
 
       if (!tokenRes.ok) {
@@ -370,6 +449,8 @@ export function registerDiscordAuthRoutes(
 
       const { user, guilds } = await fetchDiscordUserAndGuilds(tokenJson.access_token);
       const sessionId = randomBytes(24).toString('base64url');
+      cleanupExpiredMaps();
+      evictOldestIfFull(sessions, MAX_SESSIONS);
       sessions.set(sessionId, {
         id: sessionId,
         user,
@@ -383,6 +464,7 @@ export function registerDiscordAuthRoutes(
       setSessionCookie(res, signedToken);
 
       const exchangeCode = randomBytes(20).toString('base64url');
+      evictOldestIfFull(pendingExchanges, MAX_PENDING_EXCHANGES);
       pendingExchanges.set(exchangeCode, {
         sessionId,
         expiresAt: Date.now() + EXCHANGE_TTL_MS,
@@ -399,8 +481,9 @@ export function registerDiscordAuthRoutes(
       (function() {
         var exchangeCode = ${safeExchangeJson};
         var dashboardUrl = ${safeDashboardUrlJson};
+        var targetOrigin = ${safeTargetOriginJson};
         if (window.opener) {
-          window.opener.postMessage({ type: 'OAUTH_AUTH_SUCCESS', exchangeCode: exchangeCode, redirectTo: dashboardUrl }, '*');
+          window.opener.postMessage({ type: 'OAUTH_AUTH_SUCCESS', exchangeCode: exchangeCode, redirectTo: dashboardUrl }, targetOrigin);
           window.close();
         } else {
           window.location.href = dashboardUrl;
@@ -419,6 +502,17 @@ export function registerDiscordAuthRoutes(
 
   app.post('/api/auth/exchange', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
+    if (!checkAuthRateLimit(req, 'oauth-exchange', AUTH_EXCHANGE_RATE_MAX)) {
+      res.status(429).json({ error: 'Trop de tentatives. Réessayez dans une minute.' });
+      return;
+    }
+
+    const hasCustomHeader = req.headers['x-requested-with'] === 'LogotoDashboard';
+    if (!hasCustomHeader || !hasTrustedOriginHeader(req)) {
+      res.status(403).json({ error: 'En-tête ou origine de sécurité invalide.' });
+      return;
+    }
+
     const code = typeof req.body?.exchangeCode === 'string' ? req.body.exchangeCode.trim() : '';
     if (!code) {
       res.status(400).json({ error: 'Code d’échange manquant.' });
@@ -462,8 +556,8 @@ export function registerDiscordAuthRoutes(
   app.post('/api/auth/logout', (req, res) => {
     const hasBearer = Boolean(req.headers.authorization?.startsWith('Bearer '));
     const hasCustomHeader = req.headers['x-requested-with'] === 'LogotoDashboard';
-    if (!hasBearer && !hasCustomHeader && req.headers.cookie) {
-      res.status(403).json({ error: 'En-tête de sécurité manquant.' });
+    if ((!hasBearer && !hasCustomHeader && req.headers.cookie) || !hasTrustedOriginHeader(req)) {
+      res.status(403).json({ error: 'En-tête ou origine de sécurité invalide.' });
       return;
     }
     const session = extractSessionFromRequest(req);
