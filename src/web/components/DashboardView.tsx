@@ -1,15 +1,26 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type DragEvent,
+  type FormEvent,
+} from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
   CalendarDays,
   Check,
+  ChevronDown,
   ChevronRight,
   Clock,
   Copy,
   Download,
   ExternalLink,
   Image as ImageIcon,
+  Link2,
   LogOut,
   Pencil,
   Plus,
@@ -77,6 +88,8 @@ interface GuildEventItem {
   day: number;
   month: number;
   value: string;
+  imageSource?: 'lixiod' | 'discord' | 'external' | null;
+  isLixiodImage?: boolean;
   boostWarning: string | null;
   syncPending?: boolean;
   syncAt?: number | null;
@@ -226,7 +239,17 @@ export function DashboardView({ locale }: DashboardViewProps) {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   // Direct image upload state inside Create/Edit Event form
-  const [uploadProvider, setUploadProvider] = useState<'thirdparty' | 'discord'>('thirdparty');
+  const [imageSourceMode, setImageSourceMode] = useState<'thirdparty' | 'discord' | 'direct'>('thirdparty');
+  const [sourceMenuOpen, setSourceMenuOpen] = useState(false);
+  const sourceMenuRef = useRef<HTMLDivElement | null>(null);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const [directUrlInput, setDirectUrlInput] = useState('');
+  const [localPreviewUrl, setLocalPreviewUrl] = useState<string | null>(null);
+  const localPreviewUrlRef = useRef<string | null>(null);
+  const [currentImageIsLixiod, setCurrentImageIsLixiod] = useState(false);
+  const [currentImageHostLabel, setCurrentImageHostLabel] = useState<string | null>(null);
+  const [deletingLixiodImage, setDeletingLixiodImage] = useState(false);
+  const [deleteAlsoLixiod, setDeleteAlsoLixiod] = useState(true);
   const [imageUploading, setImageUploading] = useState(false);
   const [uploadCooldownSec, setUploadCooldownSec] = useState(0);
   const [uploadStatusMsg, setUploadStatusMsg] = useState<{
@@ -234,7 +257,43 @@ export function DashboardView({ locale }: DashboardViewProps) {
     text: string;
     code?: string;
   } | null>(null);
-  const [copiedImageUrl, setCopiedImageUrl] = useState(false);
+
+  const updateLocalPreviewUrl = useCallback((nextUrl: string | null) => {
+    if (localPreviewUrlRef.current && localPreviewUrlRef.current !== nextUrl) {
+      URL.revokeObjectURL(localPreviewUrlRef.current);
+    }
+    localPreviewUrlRef.current = nextUrl;
+    setLocalPreviewUrl(nextUrl);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (localPreviewUrlRef.current) {
+        URL.revokeObjectURL(localPreviewUrlRef.current);
+        localPreviewUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!sourceMenuOpen) return;
+    const handleClickOutside = (ev: MouseEvent) => {
+      if (sourceMenuRef.current && !sourceMenuRef.current.contains(ev.target as Node)) {
+        setSourceMenuOpen(false);
+      }
+    };
+    const handleEsc = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setSourceMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [sourceMenuOpen]);
 
   useEffect(() => {
     if (uploadCooldownSec <= 0) return;
@@ -769,14 +828,21 @@ export function DashboardView({ locale }: DashboardViewProps) {
 
   const openCreateForm = (prefillUrl?: string) => {
     const today = getTodayDayMonth(detail?.config.timezone);
+    const hasPrefill = typeof prefillUrl === 'string' && prefillUrl.trim().length > 0;
     setEditingChannelId(null);
     setDraftType('l');
     setDraftMonth(today.month);
     setDraftDay(String(today.day));
-    setDraftValue(typeof prefillUrl === 'string' ? prefillUrl : '');
+    setDraftValue(hasPrefill ? prefillUrl.trim() : '');
+    setDirectUrlInput(hasPrefill ? prefillUrl.trim() : '');
+    setImageSourceMode(hasPrefill ? 'direct' : 'thirdparty');
+    setSourceMenuOpen(false);
+    setIsDragOver(false);
+    updateLocalPreviewUrl(null);
+    setCurrentImageIsLixiod(false);
+    setCurrentImageHostLabel(null);
     setFormError(null);
     setUploadStatusMsg(null);
-    setCopiedImageUrl(false);
     setFormOpen(true);
     scrollToEventForm();
   };
@@ -787,9 +853,32 @@ export function DashboardView({ locale }: DashboardViewProps) {
     setDraftMonth(ev.month);
     setDraftDay(String(ev.day));
     setDraftValue(ev.value);
+    updateLocalPreviewUrl(null);
+    setSourceMenuOpen(false);
+    setIsDragOver(false);
+    if (ev.type === 'n') {
+      setDirectUrlInput('');
+      setImageSourceMode('thirdparty');
+      setCurrentImageIsLixiod(false);
+      setCurrentImageHostLabel(null);
+    } else if (ev.imageSource === 'external') {
+      setDirectUrlInput(ev.value);
+      setImageSourceMode('direct');
+      setCurrentImageIsLixiod(false);
+      setCurrentImageHostLabel(null);
+    } else if (ev.imageSource === 'discord') {
+      setDirectUrlInput('');
+      setImageSourceMode('discord');
+      setCurrentImageIsLixiod(false);
+      setCurrentImageHostLabel('Discord');
+    } else {
+      setDirectUrlInput('');
+      setImageSourceMode('thirdparty');
+      setCurrentImageIsLixiod(Boolean(ev.isLixiodImage || ev.imageSource === 'lixiod'));
+      setCurrentImageHostLabel(ev.isLixiodImage || ev.imageSource === 'lixiod' ? 'Lixiod' : null);
+    }
     setFormError(null);
     setUploadStatusMsg(null);
-    setCopiedImageUrl(false);
     setFormOpen(true);
     scrollToEventForm();
   };
@@ -879,15 +968,18 @@ export function DashboardView({ locale }: DashboardViewProps) {
     }
   };
 
-  const handleDeleteEvent = async (channelId: string) => {
+  const handleDeleteEvent = async (channelId: string, deleteLixiod = false) => {
     if (!detail) return;
     setActionBusy(true);
     try {
+      const qs = deleteLixiod ? '?deleteLixiodImage=1' : '';
       const res = await apiFetch(
-        `/api/dashboard/guilds/${encodeURIComponent(detail.guild.id)}/events/${encodeURIComponent(channelId)}`,
+        `/api/dashboard/guilds/${encodeURIComponent(detail.guild.id)}/events/${encodeURIComponent(channelId)}${qs}`,
         { method: 'DELETE' }
       );
-      const data = (await res.json().catch(() => null)) as (GuildDetail & { error?: string }) | null;
+      const data = (await res.json().catch(() => null)) as
+        | (GuildDetail & { error?: string; lixiodImageDeleted?: boolean })
+        | null;
       if (!res.ok || !data) {
         setBannerMsg({ kind: 'err', text: data?.error || 'Delete failed' });
         return;
@@ -896,7 +988,13 @@ export function DashboardView({ locale }: DashboardViewProps) {
       setConfirmDeleteId(null);
       setBannerMsg({
         kind: 'ok',
-        text: isFr ? 'Salon événement supprimé de Discord.' : 'Event channel deleted from Discord.',
+        text: data.lixiodImageDeleted
+          ? isFr
+            ? 'Salon événement supprimé de Discord et image supprimée de Lixiod.'
+            : 'Event channel deleted from Discord and image deleted from Lixiod.'
+          : isFr
+            ? 'Salon événement supprimé de Discord.'
+            : 'Event channel deleted from Discord.',
       });
     } catch {
       setBannerMsg({
@@ -1028,28 +1126,11 @@ export function DashboardView({ locale }: DashboardViewProps) {
     }
   };
 
-  const copyTextToClipboard = async (text: string): Promise<boolean> => {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      return false;
-    }
-  };
+  const processImageFile = async (file: File, forcedProvider?: 'thirdparty' | 'discord') => {
+    if (imageUploading || uploadCooldownSec > 0) return;
 
-  const handleCopyUrlValue = async (urlToCopy: string) => {
-    const clean = urlToCopy.trim();
-    if (!clean) return;
-    const ok = await copyTextToClipboard(clean);
-    if (!ok) return;
-    setCopiedImageUrl(true);
-    window.setTimeout(() => setCopiedImageUrl(false), 1800);
-  };
-
-  const handleImageFileUpload = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file || imageUploading || uploadCooldownSec > 0) return;
+    const targetProvider: 'thirdparty' | 'discord' =
+      forcedProvider ?? (imageSourceMode === 'discord' ? 'discord' : 'thirdparty');
 
     const allowedMimes = new Set([
       'image/png',
@@ -1091,7 +1172,7 @@ export function DashboardView({ locale }: DashboardViewProps) {
       return;
     }
 
-    if (uploadProvider === 'discord' && !detail) {
+    if (targetProvider === 'discord' && !detail) {
       setUploadStatusMsg({
         kind: 'err',
         text: isFr
@@ -1107,10 +1188,10 @@ export function DashboardView({ locale }: DashboardViewProps) {
 
     try {
       const params = new URLSearchParams({
-        provider: uploadProvider,
+        provider: targetProvider,
         locale,
       });
-      if (uploadProvider === 'discord' && detail) {
+      if (targetProvider === 'discord' && detail) {
         params.set('guildId', detail.guild.id);
       }
 
@@ -1131,6 +1212,7 @@ export function DashboardView({ locale }: DashboardViewProps) {
       const data = (await res.json().catch(() => ({}))) as {
         url?: string;
         hostName?: string;
+        isLixiod?: boolean;
         error?: string;
         code?: string;
         retryAfterSeconds?: number;
@@ -1151,19 +1233,23 @@ export function DashboardView({ locale }: DashboardViewProps) {
         return;
       }
 
-      const hostLabel = data.hostName || (uploadProvider === 'discord' ? 'Discord' : 'Web');
+      const hostLabel = data.hostName || (targetProvider === 'discord' ? 'Discord' : 'Web');
+      const objectUrl = URL.createObjectURL(file);
+      updateLocalPreviewUrl(objectUrl);
 
       if (!data.deduplicated) {
-        setUploadCooldownSec(uploadProvider === 'thirdparty' ? 12 : 5);
+        setUploadCooldownSec(targetProvider === 'thirdparty' ? 12 : 5);
       }
 
       setDraftValue(data.url);
-      setCopiedImageUrl(false);
+      setDirectUrlInput('');
+      setCurrentImageIsLixiod(Boolean(data.isLixiod));
+      setCurrentImageHostLabel(hostLabel);
       setUploadStatusMsg({
         kind: 'ok',
         text: isFr
-          ? `Image vérifiée et hébergée (${hostLabel}) — lien inséré ci-dessus.`
-          : `Image verified and hosted (${hostLabel}) — link inserted above.`,
+          ? `Image vérifiée et prête (${hostLabel}).`
+          : `Image verified and ready (${hostLabel}).`,
       });
     } catch {
       setUploadStatusMsg({
@@ -1174,6 +1260,84 @@ export function DashboardView({ locale }: DashboardViewProps) {
       });
     } finally {
       setImageUploading(false);
+    }
+  };
+
+  const handleImageFileUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    await processImageFile(file);
+  };
+
+  const handleImageDrop = async (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragOver(false);
+    const file = e.dataTransfer?.files?.[0];
+    if (!file) return;
+    await processImageFile(file);
+  };
+
+  const handleDeleteLixiodImage = async () => {
+    if (!detail || !currentImageIsLixiod || !isSafeImageUrl(draftValue) || deletingLixiodImage) {
+      return;
+    }
+
+    setDeletingLixiodImage(true);
+    setUploadStatusMsg(null);
+    setFormError(null);
+
+    try {
+      const res = await apiFetch(
+        `/api/dashboard/guilds/${encodeURIComponent(detail.guild.id)}/lixiod-image?locale=${encodeURIComponent(locale)}`,
+        {
+          method: 'DELETE',
+          body: JSON.stringify({
+            imageUrl: draftValue.trim(),
+            channelId: editingChannelId ?? undefined,
+          }),
+        }
+      );
+
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+      };
+
+      if (!res.ok || !data.ok) {
+        setUploadStatusMsg({
+          kind: 'err',
+          text:
+            data.error ||
+            (isFr
+              ? "Impossible de supprimer l'image sur Lixiod."
+              : 'Failed to delete image from Lixiod.'),
+        });
+        return;
+      }
+
+      updateLocalPreviewUrl(null);
+      setDraftValue('');
+      setDirectUrlInput('');
+      setCurrentImageIsLixiod(false);
+      setCurrentImageHostLabel(null);
+      setUploadCooldownSec(0);
+      setUploadStatusMsg({
+        kind: 'ok',
+        text: isFr
+          ? 'Image supprimée de Lixiod. Importez une nouvelle image avant d’enregistrer.'
+          : 'Image deleted from Lixiod. Upload a new image before saving.',
+      });
+    } catch {
+      setUploadStatusMsg({
+        kind: 'err',
+        text: isFr
+          ? "Erreur réseau lors de la suppression de l'image."
+          : 'Network error while deleting image.',
+      });
+    } finally {
+      setDeletingLixiodImage(false);
     }
   };
 
@@ -1193,7 +1357,10 @@ export function DashboardView({ locale }: DashboardViewProps) {
     return detail.events.filter((ev) => {
       if (typeFilter !== 'all' && ev.type !== typeFilter) return false;
       if (!q) return true;
-      return ev.channelName.includes(q) || ev.value.toLowerCase().includes(q);
+      return (
+        ev.channelName.includes(q) ||
+        (ev.type === 'n' && ev.value.toLowerCase().includes(q))
+      );
     });
   }, [detail, searchQuery, typeFilter]);
 
@@ -2433,172 +2600,294 @@ export function DashboardView({ locale }: DashboardViewProps) {
               )}
 
               <div className="space-y-4">
-                <div>
-                  <label htmlFor="live-ev-val" className="block text-xs font-semibold text-[#b9bbbe] mb-1.5">
-                    {draftType === 'n'
-                      ? isFr
+                {draftType === 'n' ? (
+                  <div>
+                    <label htmlFor="live-ev-val" className="block text-xs font-semibold text-[#b9bbbe] mb-1.5">
+                      {isFr
                         ? '4. Nouveau nom du serveur (2 à 100 caractères)'
-                        : '4. New server name (2 to 100 characters)'
-                      : isFr
-                        ? "4. URL HTTPS directe de l'image (ou téléversement ci-dessous)"
-                        : '4. Direct HTTPS image URL (or upload below)'}
-                  </label>
-                  <div className="flex gap-2">
+                        : '4. New server name (2 to 100 characters)'}
+                    </label>
                     <input
                       id="live-ev-val"
                       type="text"
                       value={draftValue}
                       onChange={(e) => setDraftValue(e.target.value)}
-                      placeholder={draftType === 'n' ? 'Mon Serveur' : 'https://raw.githubusercontent.com/...'}
-                      className="flex-1 min-w-0 h-11 px-3 rounded-lg bg-[#1e1f22] border border-white/10 text-sm text-[#F2F3F5]"
+                      placeholder="Mon Serveur"
+                      className="w-full h-11 px-3 rounded-lg bg-[#1e1f22] border border-white/10 text-sm text-[#F2F3F5]"
                     />
-                    {draftType !== 'n' && draftValue.trim() && (
-                      <button
-                        type="button"
-                        onClick={() => void handleCopyUrlValue(draftValue)}
-                        aria-label={isFr ? "Copier le lien de l'image" : 'Copy image link'}
-                        className="inline-flex items-center justify-center gap-1.5 h-11 px-3.5 rounded-lg bg-[#1e1f22] hover:bg-[#313338] border border-white/15 text-xs font-semibold text-[#F2F3F5] cursor-pointer shrink-0 whitespace-nowrap"
-                      >
-                        {copiedImageUrl ? (
-                          <>
-                            <Check className="w-3.5 h-3.5 text-[#43b581]" />
-                            <span>{isFr ? 'Copié' : 'Copied'}</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="w-3.5 h-3.5 text-[#a3ab72]" />
-                            <span>{isFr ? 'Copier' : 'Copy'}</span>
-                          </>
-                        )}
-                      </button>
-                    )}
                   </div>
-                </div>
-
-                {draftType !== 'n' && (
-                  <div className="rounded-lg bg-[#1e1f22] border border-white/[0.08] p-3.5 sm:p-4 space-y-3">
-                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
-                      <span className="text-xs font-semibold text-[#F2F3F5]">
-                        {isFr
-                          ? 'Ou téléverser directement une image :'
-                          : 'Or upload an image directly:'}
+                ) : (
+                  <div className="space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-[#b9bbbe]">
+                        {isFr ? '4. Image de l’événement' : '4. Event image'}
                       </span>
 
-                      <div
-                        role="radiogroup"
-                        aria-label={isFr ? "Destination d'hébergement" : 'Upload destination'}
-                        className="grid grid-cols-2 sm:inline-flex items-center gap-1 p-1 rounded-lg bg-[#2b2d31] border border-white/10 w-full sm:w-auto"
-                      >
+                      <div ref={sourceMenuRef} className="relative">
                         <button
                           type="button"
-                          role="radio"
-                          aria-checked={uploadProvider === 'thirdparty'}
-                          disabled={imageUploading}
-                          onClick={() => setUploadProvider('thirdparty')}
-                          className={`min-w-0 h-9 sm:h-8 px-2.5 sm:px-3 inline-flex items-center justify-center rounded-md text-xs font-semibold transition-colors cursor-pointer text-center disabled:opacity-60 ${
-                            uploadProvider === 'thirdparty'
-                              ? 'bg-[#8c935d] text-[#F2F3F5]'
-                              : 'text-[#b9bbbe] hover:text-[#F2F3F5]'
-                          }`}
+                          aria-expanded={sourceMenuOpen}
+                          aria-haspopup="menu"
+                          disabled={imageUploading || deletingLixiodImage}
+                          onClick={() => setSourceMenuOpen((prev) => !prev)}
+                          className="inline-flex items-center gap-2 h-9 px-3 rounded-lg bg-[#1e1f22] hover:bg-[#313338] border border-white/12 text-xs font-semibold text-[#F2F3F5] cursor-pointer disabled:opacity-50 whitespace-nowrap"
                         >
-                          <span className="truncate">
-                            {isFr ? 'Site tiers' : 'Free host'}
-                            <span className="hidden sm:inline">
-                              {isFr ? ' gratuit' : ''}
-                            </span>
+                          <span className="text-[#b9bbbe] font-normal">
+                            {isFr ? 'Méthode :' : 'Source:'}
                           </span>
-                        </button>
-                        <button
-                          type="button"
-                          role="radio"
-                          aria-checked={uploadProvider === 'discord'}
-                          disabled={imageUploading}
-                          onClick={() => {
-                            setUploadProvider('discord');
-                            setUploadCooldownSec(0);
-                            setUploadStatusMsg(null);
-                          }}
-                          className={`min-w-0 h-9 sm:h-8 px-2.5 sm:px-3 inline-flex items-center justify-center rounded-md text-xs font-semibold transition-colors cursor-pointer text-center disabled:opacity-60 ${
-                            uploadProvider === 'discord'
-                              ? 'bg-[#8c935d] text-[#F2F3F5]'
-                              : 'text-[#b9bbbe] hover:text-[#F2F3F5]'
-                          }`}
-                        >
-                          <span className="truncate">
-                            Discord <span className="hidden sm:inline font-normal opacity-85">(#log-logoto)</span>
+                          <span className="text-[#a3ab72]">
+                            {imageSourceMode === 'thirdparty'
+                              ? isFr
+                                ? 'Service tiers'
+                                : 'Third-party'
+                              : imageSourceMode === 'discord'
+                                ? 'Discord'
+                                : isFr
+                                  ? 'Lien direct'
+                                  : 'Direct link'}
                           </span>
+                          <ChevronDown
+                            className={`w-3.5 h-3.5 text-[#b9bbbe] transition-transform ${
+                              sourceMenuOpen ? 'rotate-180' : ''
+                            }`}
+                            aria-hidden="true"
+                          />
                         </button>
+
+                        {sourceMenuOpen && (
+                          <div
+                            role="menu"
+                            aria-label={isFr ? "Choix de la source d'image" : 'Image source options'}
+                            className="absolute right-0 top-full mt-1.5 w-64 rounded-lg bg-[#1e1f22] border border-white/15 shadow-xl py-1 z-30"
+                          >
+                            <button
+                              type="button"
+                              role="menuitemradio"
+                              aria-checked={imageSourceMode === 'thirdparty'}
+                              onClick={() => {
+                                setImageSourceMode('thirdparty');
+                                setSourceMenuOpen(false);
+                                setUploadCooldownSec(0);
+                                setUploadStatusMsg(null);
+                              }}
+                              className="w-full px-3 py-2 text-left flex items-start justify-between gap-2.5 hover:bg-white/[0.06] transition-colors cursor-pointer"
+                            >
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold text-[#F2F3F5]">
+                                  {isFr ? 'Service tiers (par défaut)' : 'Third-party host (default)'}
+                                </p>
+                                <p className="text-[11px] text-[#b9bbbe] mt-0.5">
+                                  {isFr
+                                    ? 'Envoi sécurisé sans afficher de lien'
+                                    : 'Secure upload without showing the URL'}
+                                </p>
+                              </div>
+                              {imageSourceMode === 'thirdparty' && (
+                                <Check className="w-4 h-4 text-[#a3ab72] shrink-0 mt-0.5" aria-hidden="true" />
+                              )}
+                            </button>
+
+                            <button
+                              type="button"
+                              role="menuitemradio"
+                              aria-checked={imageSourceMode === 'discord'}
+                              onClick={() => {
+                                setImageSourceMode('discord');
+                                setSourceMenuOpen(false);
+                                setUploadCooldownSec(0);
+                                setUploadStatusMsg(null);
+                              }}
+                              className="w-full px-3 py-2 text-left flex items-start justify-between gap-2.5 hover:bg-white/[0.06] transition-colors cursor-pointer"
+                            >
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold text-[#F2F3F5]">
+                                  Discord (#log-logoto)
+                                </p>
+                                <p className="text-[11px] text-[#b9bbbe] mt-0.5">
+                                  {isFr
+                                    ? 'Stockée dans le salon privé du bot'
+                                    : 'Stored inside the bot private channel'}
+                                </p>
+                              </div>
+                              {imageSourceMode === 'discord' && (
+                                <Check className="w-4 h-4 text-[#a3ab72] shrink-0 mt-0.5" aria-hidden="true" />
+                              )}
+                            </button>
+
+                            <button
+                              type="button"
+                              role="menuitemradio"
+                              aria-checked={imageSourceMode === 'direct'}
+                              onClick={() => {
+                                setImageSourceMode('direct');
+                                setSourceMenuOpen(false);
+                                setUploadStatusMsg(null);
+                              }}
+                              className="w-full px-3 py-2 text-left flex items-start justify-between gap-2.5 hover:bg-white/[0.06] transition-colors cursor-pointer"
+                            >
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold text-[#F2F3F5]">
+                                  {isFr ? 'Lien direct (HTTPS)' : 'Direct link (HTTPS)'}
+                                </p>
+                                <p className="text-[11px] text-[#b9bbbe] mt-0.5">
+                                  {isFr
+                                    ? 'Coller une URL HTTPS manuellement'
+                                    : 'Paste an HTTPS URL manually'}
+                                </p>
+                              </div>
+                              {imageSourceMode === 'direct' && (
+                                <Check className="w-4 h-4 text-[#a3ab72] shrink-0 mt-0.5" aria-hidden="true" />
+                              )}
+                            </button>
+                          </div>
+                        )}
                       </div>
                     </div>
 
-                    <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 sm:gap-3">
-                      <input
-                        ref={imageUploadInputRef}
-                        type="file"
-                        accept="image/png,image/jpeg,image/gif,image/webp"
-                        onChange={(ev) => void handleImageFileUpload(ev)}
-                        className="hidden"
-                      />
-                      <button
-                        type="button"
-                        disabled={imageUploading || actionBusy || uploadCooldownSec > 0}
-                        onClick={() => imageUploadInputRef.current?.click()}
-                        className="w-full sm:w-auto inline-flex items-center justify-center gap-2 h-10 px-4 rounded-lg bg-[#2b2d31] hover:bg-[#313338] border border-white/15 text-xs font-bold text-[#F2F3F5] cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                    {imageSourceMode === 'direct' ? (
+                      <div className="rounded-lg bg-[#1e1f22] border border-white/[0.08] p-3.5 sm:p-4 space-y-2">
+                        <label
+                          htmlFor="live-ev-val"
+                          className="flex items-center gap-1.5 text-xs font-semibold text-[#F2F3F5]"
+                        >
+                          <Link2 className="w-3.5 h-3.5 text-[#a3ab72]" aria-hidden="true" />
+                          <span>
+                            {isFr ? "URL HTTPS directe de l'image" : 'Direct HTTPS image URL'}
+                          </span>
+                        </label>
+                        <input
+                          id="live-ev-val"
+                          type="url"
+                          value={directUrlInput}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setDirectUrlInput(val);
+                            setDraftValue(val);
+                            updateLocalPreviewUrl(null);
+                            setCurrentImageIsLixiod(false);
+                            setCurrentImageHostLabel(null);
+                            setUploadStatusMsg(null);
+                          }}
+                          placeholder="https://example.com/image.png"
+                          className="w-full h-11 px-3 rounded-lg bg-[#2b2d31] border border-white/10 text-sm text-[#F2F3F5]"
+                        />
+                      </div>
+                    ) : (
+                      <div
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          if (!imageUploading && uploadCooldownSec === 0) {
+                            setIsDragOver(true);
+                          }
+                        }}
+                        onDragLeave={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setIsDragOver(false);
+                        }}
+                        onDrop={(e) => void handleImageDrop(e)}
+                        className={`rounded-lg bg-[#1e1f22] border border-dashed transition-colors p-5 sm:p-6 text-center space-y-3 ${
+                          isDragOver
+                            ? 'border-[#a3ab72] bg-[#8c935d]/10'
+                            : 'border-white/20 hover:border-white/35'
+                        }`}
                       >
-                        <Upload className="w-3.5 h-3.5 text-[#a3ab72]" aria-hidden="true" />
-                        <span>
-                          {imageUploading
-                            ? isFr
-                              ? 'Vérification et envoi…'
-                              : 'Checking & uploading…'
-                            : uploadCooldownSec > 0
-                              ? isFr
-                                ? `Patientez ${uploadCooldownSec} s…`
-                                : `Wait ${uploadCooldownSec}s…`
-                              : isFr
-                                ? 'Importer une image'
-                                : 'Upload image'}
-                        </span>
-                      </button>
+                        <input
+                          ref={imageUploadInputRef}
+                          type="file"
+                          accept="image/png,image/jpeg,image/gif,image/webp"
+                          onChange={(ev) => void handleImageFileUpload(ev)}
+                          className="hidden"
+                        />
 
-                      {uploadStatusMsg ? (
-                        <div className="flex flex-wrap items-center gap-2">
-                          <p
-                            className={`text-xs leading-relaxed ${
-                              uploadStatusMsg.kind === 'ok' ? 'text-[#43b581]' : 'text-[#f04747]'
-                            }`}
-                          >
-                            {uploadStatusMsg.text}
-                          </p>
-                          {uploadStatusMsg.kind === 'err' &&
-                            uploadStatusMsg.code === 'THIRDPARTY_UNAVAILABLE' &&
-                            uploadProvider === 'thirdparty' &&
-                            detail.configured && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setUploadProvider('discord');
-                                  setUploadCooldownSec(0);
-                                  setUploadStatusMsg(null);
-                                }}
-                                className="inline-flex items-center h-7 px-2.5 rounded bg-[#2b2d31] hover:bg-[#313338] border border-white/15 text-[11px] font-semibold text-[#F2F3F5] cursor-pointer whitespace-nowrap"
-                              >
-                                {isFr ? 'Passer à Discord (#log-logoto)' : 'Switch to Discord (#log-logoto)'}
-                              </button>
+                        <div className="flex flex-col items-center gap-2">
+                          <div className="w-10 h-10 rounded-lg bg-[#2b2d31] border border-white/10 flex items-center justify-center">
+                            {imageUploading ? (
+                              <RefreshCw className="w-5 h-5 text-[#a3ab72] animate-spin" aria-hidden="true" />
+                            ) : (
+                              <Upload className="w-5 h-5 text-[#a3ab72]" aria-hidden="true" />
                             )}
+                          </div>
+                          <div className="space-y-1">
+                            <p className="text-sm font-semibold text-[#F2F3F5]">
+                              {imageUploading
+                                ? isFr
+                                  ? 'Vérification et envoi de l’image…'
+                                  : 'Checking & uploading image…'
+                                : uploadCooldownSec > 0
+                                  ? isFr
+                                    ? `Patientez ${uploadCooldownSec} s avant un nouvel envoi…`
+                                    : `Wait ${uploadCooldownSec}s before uploading again…`
+                                  : isFr
+                                    ? 'Déposez votre image ici ou importez un fichier'
+                                    : 'Drop your image here or choose a file'}
+                            </p>
+                            <p className="text-xs text-[#b9bbbe]">
+                              {imageSourceMode === 'discord'
+                                ? isFr
+                                  ? `Envoi dans #log-logoto (PNG, JPG, GIF, WEBP — max ${MAX_IMAGE_UPLOAD_MB} Mo)`
+                                  : `Uploads to #log-logoto (PNG, JPG, GIF, WEBP — max ${MAX_IMAGE_UPLOAD_MB} MB)`
+                                : isFr
+                                  ? `Hébergement via service tiers (PNG, JPG, GIF, WEBP — max ${MAX_IMAGE_UPLOAD_MB} Mo)`
+                                  : `Third-party upload (PNG, JPG, GIF, WEBP — max ${MAX_IMAGE_UPLOAD_MB} MB)`}
+                            </p>
+                          </div>
                         </div>
-                      ) : (
-                        <p className="text-[11px] text-[#b9bbbe]">
-                          {uploadProvider === 'discord'
-                            ? isFr
-                              ? `Envoi dans #log-logoto (PNG, JPG, GIF, WEBP — max ${MAX_IMAGE_UPLOAD_MB} Mo, modération auto)`
-                              : `Uploads to #log-logoto (PNG, JPG, GIF, WEBP — max ${MAX_IMAGE_UPLOAD_MB} MB, auto-moderated)`
-                            : isFr
-                              ? `Hébergeur gratuit externe (PNG, JPG, GIF, WEBP — max ${MAX_IMAGE_UPLOAD_MB} Mo, modération auto)`
-                              : `External free host (PNG, JPG, GIF, WEBP — max ${MAX_IMAGE_UPLOAD_MB} MB, auto-moderated)`}
-                        </p>
-                      )}
-                    </div>
+
+                        <div className="flex flex-wrap items-center justify-center gap-2.5">
+                          <button
+                            type="button"
+                            disabled={imageUploading || actionBusy || deletingLixiodImage || uploadCooldownSec > 0}
+                            onClick={() => imageUploadInputRef.current?.click()}
+                            className="inline-flex items-center justify-center gap-2 h-10 px-5 rounded-lg bg-[#8c935d] hover:bg-[#767d4f] text-xs font-bold text-[#F2F3F5] cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                          >
+                            <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>
+                              {imageUploading
+                                ? isFr
+                                  ? 'Envoi en cours…'
+                                  : 'Uploading…'
+                                : uploadCooldownSec > 0
+                                  ? isFr
+                                    ? `Patientez ${uploadCooldownSec} s`
+                                    : `Wait ${uploadCooldownSec}s`
+                                  : isFr
+                                    ? 'Choisir une image'
+                                    : 'Choose image'}
+                            </span>
+                          </button>
+                        </div>
+
+                        {uploadStatusMsg && (
+                          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                            <p
+                              className={`text-xs font-medium ${
+                                uploadStatusMsg.kind === 'ok' ? 'text-[#43b581]' : 'text-[#f04747]'
+                              }`}
+                            >
+                              {uploadStatusMsg.text}
+                            </p>
+                            {uploadStatusMsg.kind === 'err' &&
+                              uploadStatusMsg.code === 'THIRDPARTY_UNAVAILABLE' &&
+                              imageSourceMode === 'thirdparty' &&
+                              detail.configured && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setImageSourceMode('discord');
+                                    setUploadCooldownSec(0);
+                                    setUploadStatusMsg(null);
+                                  }}
+                                  className="inline-flex items-center h-7 px-2.5 rounded bg-[#2b2d31] hover:bg-[#313338] border border-white/15 text-[11px] font-semibold text-[#F2F3F5] cursor-pointer whitespace-nowrap"
+                                >
+                                  {isFr ? 'Passer à Discord (#log-logoto)' : 'Switch to Discord (#log-logoto)'}
+                                </button>
+                              )}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -2628,62 +2917,95 @@ export function DashboardView({ locale }: DashboardViewProps) {
                   </div>
                 ) : (
                   <div className="rounded-lg bg-[#1e1f22] border border-white/[0.08] p-4 space-y-3">
-                    <div className="flex items-center justify-between gap-2 text-xs text-[#b9bbbe]">
-                      <span className="font-semibold text-[#F2F3F5]">
-                        {draftType === 'l'
-                          ? isFr
-                            ? 'Aperçu du logo (Carré 1:1)'
-                            : 'Logo Preview (1:1 Square)'
-                          : draftType === 'b'
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#b9bbbe]">
+                      <div className="flex items-center gap-2.5">
+                        <span className="font-semibold text-[#F2F3F5]">
+                          {draftType === 'l'
                             ? isFr
-                              ? 'Aperçu de la bannière (Rectangle 16:9)'
-                              : 'Banner Preview (16:9 Rectangle)'
-                            : isFr
-                              ? "Aperçu de l'image d'invitation (Rectangle 16:9)"
-                              : 'Invite Splash Preview (16:9 Rectangle)'}
-                      </span>
-                      <span className="font-mono text-[#a3ab72] tabular-nums">
-                        {draftType === 'l'
-                          ? '512 × 512 px'
-                          : draftType === 'b'
-                            ? '960 × 540 px'
-                            : '1920 × 1080 px'}
-                      </span>
+                              ? 'Aperçu du logo (Carré 1:1)'
+                              : 'Logo Preview (1:1 Square)'
+                            : draftType === 'b'
+                              ? isFr
+                                ? 'Aperçu de la bannière (Rectangle 16:9)'
+                                : 'Banner Preview (16:9 Rectangle)'
+                              : isFr
+                                ? "Aperçu de l'image d'invitation (Rectangle 16:9)"
+                                : 'Invite Splash Preview (16:9 Rectangle)'}
+                        </span>
+                        {currentImageHostLabel && isSafeImageUrl(draftValue) && (
+                          <span className="text-[11px] text-[#b9bbbe]">
+                            ({currentImageHostLabel})
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-3">
+                        <span className="font-mono text-[#a3ab72] tabular-nums">
+                          {draftType === 'l'
+                            ? '512 × 512 px'
+                            : draftType === 'b'
+                              ? '960 × 540 px'
+                              : '1920 × 1080 px'}
+                        </span>
+                        {currentImageIsLixiod && isSafeImageUrl(draftValue) && (
+                          <button
+                            type="button"
+                            disabled={deletingLixiodImage || imageUploading || actionBusy}
+                            onClick={() => void handleDeleteLixiodImage()}
+                            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md bg-[#f04747]/15 hover:bg-[#f04747]/25 border border-[#f04747]/40 text-xs font-semibold text-[#f04747] transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>
+                              {deletingLixiodImage
+                                ? isFr
+                                  ? 'Suppression…'
+                                  : 'Deleting…'
+                                : isFr
+                                  ? "Supprimer l'image"
+                                  : 'Delete image'}
+                            </span>
+                          </button>
+                        )}
+                      </div>
                     </div>
 
-                    {draftType === 'l' ? (
-                      <div className="w-28 h-28 sm:w-32 sm:h-32 aspect-square rounded-2xl overflow-hidden border border-white/15 bg-[#23252a] flex items-center justify-center">
-                        {isSafeImageUrl(draftValue) ? (
-                          <ResilientImage
-                            src={draftValue.trim()}
-                            alt={previewChannelName}
-                            fallbackLabel="1:1"
-                            className="w-full h-full object-cover"
-                          />
-                        ) : (
-                          <div className="flex flex-col items-center gap-1.5 text-[#b9bbbe]">
-                            <ImageIcon className="w-6 h-6 text-[#a3ab72]/70" aria-hidden="true" />
-                            <span className="font-mono text-[11px]">1:1</span>
-                          </div>
-                        )}
-                      </div>
-                    ) : (
-                      <div className="w-full max-w-[360px] aspect-video rounded-xl overflow-hidden border border-white/15 bg-[#23252a] flex items-center justify-center">
-                        {isSafeImageUrl(draftValue) ? (
-                          <ResilientImage
-                            src={draftValue.trim()}
-                            alt={previewChannelName}
-                            fallbackLabel="16:9"
-                            className="w-full h-full object-cover"
-                          />
-                        ) : (
-                          <div className="flex flex-col items-center gap-1.5 text-[#b9bbbe]">
-                            <ImageIcon className="w-7 h-7 text-[#a3ab72]/70" aria-hidden="true" />
-                            <span className="font-mono text-xs">16:9</span>
-                          </div>
-                        )}
-                      </div>
-                    )}
+                    {(() => {
+                      const previewSrc =
+                        localPreviewUrl || (isSafeImageUrl(draftValue) ? draftValue.trim() : '');
+                      return draftType === 'l' ? (
+                        <div className="w-28 h-28 sm:w-32 sm:h-32 aspect-square rounded-2xl overflow-hidden border border-white/15 bg-[#23252a] flex items-center justify-center">
+                          {previewSrc ? (
+                            <ResilientImage
+                              src={previewSrc}
+                              alt={previewChannelName}
+                              fallbackLabel="1:1"
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <div className="flex flex-col items-center gap-1.5 text-[#b9bbbe]">
+                              <ImageIcon className="w-6 h-6 text-[#a3ab72]/70" aria-hidden="true" />
+                              <span className="font-mono text-[11px]">1:1</span>
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="w-full max-w-[360px] aspect-video rounded-xl overflow-hidden border border-white/15 bg-[#23252a] flex items-center justify-center">
+                          {previewSrc ? (
+                            <ResilientImage
+                              src={previewSrc}
+                              alt={previewChannelName}
+                              fallbackLabel="16:9"
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <div className="flex flex-col items-center gap-1.5 text-[#b9bbbe]">
+                              <ImageIcon className="w-7 h-7 text-[#a3ab72]/70" aria-hidden="true" />
+                              <span className="font-mono text-xs">16:9</span>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                 )}
               </div>
@@ -2794,32 +3116,63 @@ export function DashboardView({ locale }: DashboardViewProps) {
                             <p className="text-xs font-medium text-[#F2F3F5]">
                               {getEventTypeLabel(locale, ev.type)}
                             </p>
-                            <p
-                              title={ev.value}
-                              className="font-mono text-xs text-[#b9bbbe] truncate"
-                            >
-                              {ev.value}
-                            </p>
+                            {ev.type === 'n' ? (
+                              <p
+                                title={ev.value}
+                                className="font-mono text-xs text-[#b9bbbe] truncate"
+                              >
+                                {ev.value}
+                              </p>
+                            ) : (
+                              <p className="text-xs text-[#b9bbbe] truncate">
+                                {ev.imageSource === 'lixiod'
+                                  ? isFr
+                                    ? 'Image hébergée (Lixiod)'
+                                    : 'Hosted image (Lixiod)'
+                                  : ev.imageSource === 'discord'
+                                    ? isFr
+                                      ? 'Image hébergée (Discord)'
+                                      : 'Hosted image (Discord)'
+                                    : isFr
+                                      ? 'Lien HTTPS configuré'
+                                      : 'HTTPS link configured'}
+                              </p>
+                            )}
                           </div>
                         </div>
 
                         {isConfirming ? (
-                          <div className="grid grid-cols-2 gap-2 pt-1">
-                            <button
-                              type="button"
-                              disabled={actionBusy}
-                              onClick={() => void handleDeleteEvent(ev.id)}
-                              className="h-10 px-3 rounded-lg bg-[#f04747] text-xs font-semibold text-white cursor-pointer"
-                            >
-                              {isFr ? 'Confirmer' : 'Confirm'}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteId(null)}
-                              className="h-10 px-3 rounded-lg bg-[#1e1f22] border border-white/15 text-xs font-semibold text-[#F2F3F5] cursor-pointer"
-                            >
-                              {isFr ? 'Annuler' : 'Cancel'}
-                            </button>
+                          <div className="space-y-2.5 pt-1">
+                            {ev.isLixiodImage && (
+                              <label className="flex items-center gap-2 text-xs text-[#b9bbbe] cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={deleteAlsoLixiod}
+                                  onChange={(e) => setDeleteAlsoLixiod(e.target.checked)}
+                                  className="w-4 h-4 accent-[#f04747] cursor-pointer"
+                                />
+                                <span>
+                                  {isFr ? 'Supprimer aussi l’image sur Lixiod' : 'Also delete image from Lixiod'}
+                                </span>
+                              </label>
+                            )}
+                            <div className="grid grid-cols-2 gap-2">
+                              <button
+                                type="button"
+                                disabled={actionBusy}
+                                onClick={() => void handleDeleteEvent(ev.id, Boolean(ev.isLixiodImage && deleteAlsoLixiod))}
+                                className="h-10 px-3 rounded-lg bg-[#f04747] text-xs font-semibold text-white cursor-pointer"
+                              >
+                                {isFr ? 'Confirmer' : 'Confirm'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="h-10 px-3 rounded-lg bg-[#1e1f22] border border-white/15 text-xs font-semibold text-[#F2F3F5] cursor-pointer"
+                              >
+                                {isFr ? 'Annuler' : 'Cancel'}
+                              </button>
+                            </div>
                           </div>
                         ) : (
                           <div className="grid grid-cols-2 gap-2 pt-1">
@@ -2833,7 +3186,10 @@ export function DashboardView({ locale }: DashboardViewProps) {
                             </button>
                             <button
                               type="button"
-                              onClick={() => setConfirmDeleteId(ev.id)}
+                              onClick={() => {
+                                setDeleteAlsoLixiod(true);
+                                setConfirmDeleteId(ev.id);
+                              }}
                               className="inline-flex items-center justify-center gap-1.5 h-10 px-3 rounded-lg bg-[#1e1f22] hover:bg-[#f04747]/15 border border-white/10 text-xs font-semibold text-[#F2F3F5] cursor-pointer"
                             >
                               <Trash2 className="w-3.5 h-3.5 text-[#f04747]" aria-hidden="true" />
@@ -2912,31 +3268,64 @@ export function DashboardView({ locale }: DashboardViewProps) {
                               {ev.day} {getMonthLabel(locale, ev.month)}
                             </td>
                             <td className="py-3 px-4 max-w-[260px]">
-                              <span
-                                title={ev.value}
-                                className="block truncate font-mono text-xs text-[#F2F3F5]/85"
-                              >
-                                {ev.value}
-                              </span>
+                              {ev.type === 'n' ? (
+                                <span
+                                  title={ev.value}
+                                  className="block truncate font-mono text-xs text-[#F2F3F5]/85"
+                                >
+                                  {ev.value}
+                                </span>
+                              ) : (
+                                <span className="block truncate text-xs text-[#b9bbbe]">
+                                  {ev.imageSource === 'lixiod'
+                                    ? isFr
+                                      ? 'Image hébergée (Lixiod)'
+                                      : 'Hosted image (Lixiod)'
+                                    : ev.imageSource === 'discord'
+                                      ? isFr
+                                        ? 'Image hébergée (Discord)'
+                                        : 'Hosted image (Discord)'
+                                      : isFr
+                                        ? 'Lien HTTPS configuré'
+                                        : 'HTTPS link configured'}
+                                </span>
+                              )}
                             </td>
                             <td className="py-3 px-4 text-right whitespace-nowrap">
                               {isConfirming ? (
-                                <div className="inline-flex items-center gap-2">
-                                  <button
-                                    type="button"
-                                    disabled={actionBusy}
-                                    onClick={() => void handleDeleteEvent(ev.id)}
-                                    className="h-9 min-w-[84px] px-3 rounded bg-[#f04747] text-xs font-semibold text-white cursor-pointer"
-                                  >
-                                    {isFr ? 'Confirmer' : 'Confirm'}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setConfirmDeleteId(null)}
-                                    className="h-9 min-w-[84px] px-3 rounded bg-[#1e1f22] border border-white/15 text-xs font-semibold text-[#F2F3F5] cursor-pointer"
-                                  >
-                                    {isFr ? 'Annuler' : 'Cancel'}
-                                  </button>
+                                <div className="inline-flex flex-col items-end gap-1.5">
+                                  <div className="inline-flex items-center gap-2">
+                                    <button
+                                      type="button"
+                                      disabled={actionBusy}
+                                      onClick={() =>
+                                        void handleDeleteEvent(ev.id, Boolean(ev.isLixiodImage && deleteAlsoLixiod))
+                                      }
+                                      className="h-9 min-w-[84px] px-3 rounded bg-[#f04747] text-xs font-semibold text-white cursor-pointer"
+                                    >
+                                      {isFr ? 'Confirmer' : 'Confirm'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteId(null)}
+                                      className="h-9 min-w-[84px] px-3 rounded bg-[#1e1f22] border border-white/15 text-xs font-semibold text-[#F2F3F5] cursor-pointer"
+                                    >
+                                      {isFr ? 'Annuler' : 'Cancel'}
+                                    </button>
+                                  </div>
+                                  {ev.isLixiodImage && (
+                                    <label className="inline-flex items-center gap-1.5 text-[11px] text-[#b9bbbe] cursor-pointer">
+                                      <input
+                                        type="checkbox"
+                                        checked={deleteAlsoLixiod}
+                                        onChange={(e) => setDeleteAlsoLixiod(e.target.checked)}
+                                        className="w-3.5 h-3.5 accent-[#f04747] cursor-pointer"
+                                      />
+                                      <span>
+                                        {isFr ? 'Supprimer sur Lixiod' : 'Delete from Lixiod'}
+                                      </span>
+                                    </label>
+                                  )}
                                 </div>
                               ) : (
                                 <div className="inline-flex items-center gap-1.5">
@@ -2950,7 +3339,10 @@ export function DashboardView({ locale }: DashboardViewProps) {
                                   </button>
                                   <button
                                     type="button"
-                                    onClick={() => setConfirmDeleteId(ev.id)}
+                                    onClick={() => {
+                                      setDeleteAlsoLixiod(true);
+                                      setConfirmDeleteId(ev.id);
+                                    }}
                                     aria-label={isFr ? `Supprimer ${ev.channelName}` : `Delete ${ev.channelName}`}
                                     className="w-9 h-9 inline-flex items-center justify-center rounded-md text-[#b9bbbe] hover:text-[#f04747] hover:bg-[#f04747]/10 cursor-pointer"
                                   >

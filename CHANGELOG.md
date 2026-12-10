@@ -1,5 +1,9 @@
 # Changelog
 
+## [2.4.0] - 2026-12-10 (Mineur)
+
+- Refonte upload dashboard avec sous-menu, masquage des liens, suppression Lixiod et upload depuis /settings
+
 ## [2.3.1] - 2026-12-10 (Patch)
 
 - Remplacement du fallback Gemini par des API dédiées gratuites (Sightengine et Hugging Face Falconsai NSFW) en complément d'omni-moderation-latest

@@ -1,8 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { AttachmentBuilder, EmbedBuilder, PermissionsBitField, type Client, type Guild } from 'discord.js';
+import { EmbedBuilder, type Client, type Guild } from 'discord.js';
 import express, { type Express, type NextFunction, type Response } from 'express';
 import { MAX_IMAGE_UPLOAD_BYTES, MAX_IMAGE_UPLOAD_MB } from '../shared/uploadLimits.js';
-import { BOT_VERSION } from '../shared/version.js';
 import { followAnnouncementsInLogChannel } from '../bot/commands/setupCommand.js';
 import { t } from '../bot/i18n/index.js';
 import {
@@ -50,7 +49,22 @@ import {
   formatModerationRejectionMessage,
   moderateUploadedImage,
 } from './imageModeration.js';
-import { uploadToLixiod } from './lixiodHost.js';
+import {
+  classifyImageSource,
+  detectImageMagic,
+  evictThirdPartyDedupeByUrl,
+  getCachedThirdPartyUpload,
+  getLixiodApiKey,
+  getSxcuRetryWaitSeconds,
+  isUserLixiodUploadOwner,
+  pruneImageUploadCaches,
+  recordLixiodUploadOwnership,
+  resolveGuildLogChannelForUpload,
+  setCachedThirdPartyUpload,
+  uploadImageToDiscordChannel,
+  uploadToThirdPartyHost,
+} from './imageUploadService.js';
+import { deleteLixiodFile, isLixiodImageUrl } from './lixiodHost.js';
 
 const MAX_IMPORT_ENTRIES = 500;
 
@@ -223,6 +237,8 @@ async function buildGuildDetailResponse(guild: Guild) {
       day: ev.day,
       month: ev.month,
       value: ev.value,
+      imageSource: ev.type === 'n' ? null : classifyImageSource(ev.value),
+      isLixiodImage: ev.type !== 'n' && isLixiodImageUrl(ev.value),
       boostWarning: getBoostRequirementWarning(guild, ev.type, locale),
       syncPending: Boolean(ev.syncPending),
       syncAt: ev.syncAt ?? null,
@@ -633,7 +649,7 @@ export function registerDashboardRoutes(
     })
   );
 
-  // Delete event channel (/settings -> Supprimer)
+  // Delete event channel (/settings -> Supprimer), optionally deleting hosted Lixiod image
   app.delete(
     '/api/dashboard/guilds/:guildId/events/:channelId',
     requireDiscordAuth,
@@ -653,14 +669,168 @@ export function registerDashboardRoutes(
         res.status(400).json({ error: 'Identifiant de salon invalide.' });
         return;
       }
+
+      const eventsBefore = await listEvents(guild);
+      const targetEvent = eventsBefore.find((ev) => ev.channel.id === channelId);
+      const wantDeleteLixiod =
+        req.query.deleteLixiodImage === '1' || req.body?.deleteLixiodImage === true;
+
       const deleted = await deleteEvent(guild, channelId);
       if (!deleted) {
         res.status(404).json({ error: 'Événement introuvable ou déjà supprimé.' });
         return;
       }
 
+      let lixiodImageDeleted = false;
+      if (
+        wantDeleteLixiod &&
+        targetEvent &&
+        targetEvent.type !== 'n' &&
+        isLixiodImageUrl(targetEvent.value)
+      ) {
+        const lixiodKey = getLixiodApiKey();
+        if (lixiodKey) {
+          try {
+            const delRes = await deleteLixiodFile(targetEvent.value, lixiodKey);
+            evictThirdPartyDedupeByUrl(targetEvent.value);
+            lixiodImageDeleted = delRes.ok;
+          } catch (err) {
+            console.warn('[Logoto] Failed to delete Lixiod image along with event:', err);
+          }
+        }
+      }
+
       await guild.channels.fetch().catch(() => null);
-      res.json(await buildGuildDetailResponse(guild));
+      const detail = await buildGuildDetailResponse(guild);
+      res.json({
+        ...detail,
+        lixiodImageDeleted,
+      });
+    })
+  );
+
+  // Delete a Lixiod-hosted image only (via DELETE https://data.lixiod.fr.eu.org/api/v1/files/...)
+  app.delete(
+    '/api/dashboard/guilds/:guildId/lixiod-image',
+    requireDiscordAuth,
+    asyncRoute(async (req, res) => {
+      const session = req.discordSession!;
+      const guild = await resolveAuthorizedBotGuild(req, res, getDiscordClient);
+      if (!guild) return;
+
+      const reqLocale = req.query.locale === 'en' ? 'en' : 'fr';
+      const channelId =
+        typeof req.body?.channelId === 'string' ? req.body.channelId.trim() : '';
+      const rawImageUrl =
+        typeof req.body?.imageUrl === 'string' ? req.body.imageUrl.trim() : '';
+
+      const events = await listEvents(guild);
+      let targetUrl = '';
+
+      if (channelId) {
+        if (!/^\d{15,22}$/.test(channelId)) {
+          res.status(400).json({ error: 'Identifiant de salon invalide.' });
+          return;
+        }
+        const matchedEvent = events.find((ev) => ev.channel.id === channelId);
+        if (!matchedEvent || matchedEvent.type === 'n') {
+          res.status(404).json({
+            error:
+              reqLocale === 'en'
+                ? 'Image event not found.'
+                : 'Événement image introuvable.',
+          });
+          return;
+        }
+        if (rawImageUrl && rawImageUrl !== matchedEvent.value) {
+          if (isLixiodImageUrl(rawImageUrl) && isUserLixiodUploadOwner(rawImageUrl, session.user.id)) {
+            targetUrl = rawImageUrl;
+          } else {
+            res.status(403).json({
+              error:
+                reqLocale === 'en'
+                  ? 'You are not allowed to delete this image.'
+                  : "Vous n'êtes pas autorisé à supprimer cette image.",
+            });
+            return;
+          }
+        } else {
+          targetUrl = matchedEvent.value;
+        }
+      } else if (rawImageUrl) {
+        const belongsToGuild = events.some(
+          (ev) => ev.type !== 'n' && ev.value === rawImageUrl
+        );
+        const ownedByUser = isUserLixiodUploadOwner(rawImageUrl, session.user.id);
+        if (!belongsToGuild && !ownedByUser) {
+          res.status(403).json({
+            error:
+              reqLocale === 'en'
+                ? 'You are not allowed to delete this image.'
+                : "Vous n'êtes pas autorisé à supprimer cette image.",
+          });
+          return;
+        }
+        targetUrl = rawImageUrl;
+      } else {
+        res.status(400).json({
+          error:
+            reqLocale === 'en'
+              ? 'Missing Lixiod image reference.'
+              : 'Référence de l’image Lixiod manquante.',
+        });
+        return;
+      }
+
+      if (!isLixiodImageUrl(targetUrl)) {
+        res.status(400).json({
+          error:
+            reqLocale === 'en'
+              ? 'Only images hosted on Lixiod can be deleted.'
+              : 'Seules les images hébergées sur Lixiod peuvent être supprimées.',
+        });
+        return;
+      }
+
+      const lixiodKey = getLixiodApiKey();
+      if (!lixiodKey) {
+        res.status(503).json({
+          error:
+            reqLocale === 'en'
+              ? 'Lixiod deletion is not configured on the server.'
+              : "La suppression Lixiod n'est pas configurée sur le serveur.",
+        });
+        return;
+      }
+
+      try {
+        const result = await deleteLixiodFile(targetUrl, lixiodKey);
+        evictThirdPartyDedupeByUrl(targetUrl);
+
+        if (!result.ok && result.status !== 404) {
+          res.status(502).json({
+            error:
+              reqLocale === 'en'
+                ? `Lixiod returned an error (${result.status}) while deleting the file.`
+                : `Lixiod a renvoyé une erreur (${result.status}) lors de la suppression.`,
+          });
+          return;
+        }
+
+        res.json({
+          ok: true,
+          deleted: result.ok,
+          alreadyMissing: result.status === 404,
+        });
+      } catch (err) {
+        console.warn('[Logoto] Lixiod image delete error:', err);
+        res.status(502).json({
+          error:
+            reqLocale === 'en'
+              ? 'Failed to delete image from Lixiod.'
+              : "Impossible de supprimer l'image sur Lixiod.",
+        });
+      }
     })
   );
 
@@ -785,13 +955,6 @@ export function registerDashboardRoutes(
   const activeUploadsByUser = new Set<string>();
   const userUploadTimestamps = new Map<string, number[]>();
   let globalThirdPartyTimestamps: number[] = [];
-  let lixiodBackoffUntil = 0;
-  let imgbbBackoffUntil = 0;
-  let sxcuBackoffUntil = 0;
-  const thirdPartyDedupeCache = new Map<
-    string,
-    { url: string; hostName: string; expiresAt: number }
-  >();
 
   function pruneOldTimestamps(list: number[], maxAgeMs: number, now: number): number[] {
     const cutoff = now - maxAgeMs;
@@ -902,11 +1065,7 @@ export function registerDashboardRoutes(
 
   function cleanupUploadCaches(): void {
     const now = Date.now();
-    for (const [k, expiresEntry] of thirdPartyDedupeCache.entries()) {
-      if (expiresEntry.expiresAt <= now) {
-        thirdPartyDedupeCache.delete(k);
-      }
-    }
+    pruneImageUploadCaches();
     const maxWindow = 24 * 60 * 60_000;
     for (const [k, list] of userUploadTimestamps.entries()) {
       const kept = pruneOldTimestamps(list, maxWindow, now);
@@ -939,263 +1098,7 @@ export function registerDashboardRoutes(
     return `Limite anti-spam atteinte. Veuillez patienter ${retryAfterSeconds} s avant d'envoyer une autre image.`;
   }
 
-  function detectImageMagic(buf: Buffer): { ext: string; mime: string } | null {
-    if (buf.length < 12) return null;
-    // PNG: 89 50 4E 47 0D 0A 1A 0A
-    if (
-      buf[0] === 0x89 &&
-      buf[1] === 0x50 &&
-      buf[2] === 0x4e &&
-      buf[3] === 0x47 &&
-      buf[4] === 0x0d &&
-      buf[5] === 0x0a &&
-      buf[6] === 0x1a &&
-      buf[7] === 0x0a
-    ) {
-      return { ext: 'png', mime: 'image/png' };
-    }
-    // JPEG: FF D8 FF
-    if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
-      return { ext: 'jpg', mime: 'image/jpeg' };
-    }
-    // GIF: GIF87a / GIF89a
-    const gifHeader = buf.subarray(0, 6).toString('ascii');
-    if (gifHeader === 'GIF87a' || gifHeader === 'GIF89a') {
-      return { ext: 'gif', mime: 'image/gif' };
-    }
-    // WEBP: RIFF....WEBP
-    if (
-      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
-      buf.subarray(8, 12).toString('ascii') === 'WEBP'
-    ) {
-      return { ext: 'webp', mime: 'image/webp' };
-    }
-    return null;
-  }
-
-  function normalizeEnvSecret(raw?: string): string {
-    if (!raw) return '';
-    return raw.trim().replace(/^["']|["']$/g, '').trim();
-  }
-
-  async function uploadToThirdPartyHost(
-    buf: Buffer,
-    filename: string,
-    mime: string
-  ): Promise<{ url: string; hostName: string }> {
-    const failures: string[] = [];
-
-    // 1. Lixiod (data.lixiod.fr.eu.org, if LIXIOD_API_KEY is configured)
-    const lixiodKey = normalizeEnvSecret(process.env.LIXIOD_API_KEY);
-    if (lixiodKey) {
-      if (Date.now() >= lixiodBackoffUntil) {
-        const lixiodRes = await uploadToLixiod(buf, filename, mime, lixiodKey);
-        if (lixiodRes.ok) {
-          return { url: lixiodRes.url, hostName: 'Lixiod' };
-        }
-        failures.push(lixiodRes.reason);
-        if (lixiodRes.backoffMs) {
-          lixiodBackoffUntil = Date.now() + lixiodRes.backoffMs;
-        }
-        console.warn(`[Logoto] Lixiod upload failed (${lixiodRes.reason}).`);
-      } else {
-        failures.push('Lixiod:backoff');
-      }
-    }
-
-    // 2. ImgBB (if IMGBB_API_KEY is configured)
-    const imgbbKey = normalizeEnvSecret(process.env.IMGBB_API_KEY);
-    if (imgbbKey && Date.now() >= imgbbBackoffUntil) {
-      try {
-        const form = new FormData();
-        form.append('image', new Blob([new Uint8Array(buf)], { type: mime }), filename);
-        form.append('name', filename.replace(/\.[^.]+$/, ''));
-
-        const resp = await fetch(
-          `https://api.imgbb.com/1/upload?key=${encodeURIComponent(imgbbKey)}`,
-          {
-            method: 'POST',
-            body: form,
-            signal: AbortSignal.timeout(30_000),
-          }
-        );
-
-        if (resp.status === 429) {
-          imgbbBackoffUntil = Date.now() + IMGBB_BACKOFF_MS;
-          failures.push('ImgBB:429');
-          console.warn('[Logoto] ImgBB rate-limited (429); backing off 10m.');
-        } else if (resp.ok) {
-          const json = (await resp.json()) as {
-            success?: boolean;
-            data?: { image?: { url?: string }; url?: string; display_url?: string };
-          };
-          const url = (
-            json.data?.image?.url ||
-            json.data?.url ||
-            json.data?.display_url ||
-            ''
-          ).trim();
-          if (json.success && isSafeImageUrl(url)) {
-            return { url, hostName: 'ImgBB' };
-          }
-          failures.push('ImgBB:invalid-response');
-          console.warn('[Logoto] ImgBB returned unexpected payload.');
-        } else {
-          const errText = (await resp.text().catch(() => '')).toLowerCase();
-          failures.push(`ImgBB:${resp.status}`);
-          if (
-            resp.status === 400 ||
-            resp.status === 401 ||
-            resp.status === 403
-          ) {
-            if (
-              errText.includes('rate') ||
-              errText.includes('limit') ||
-              errText.includes('flood') ||
-              errText.includes('spam') ||
-              errText.includes('invalid api') ||
-              errText.includes('expired')
-            ) {
-              imgbbBackoffUntil = Date.now() + IMGBB_BACKOFF_MS;
-            }
-          }
-          console.warn(`[Logoto] ImgBB upload failed (${resp.status}).`);
-        }
-      } catch (err) {
-        failures.push('ImgBB:network');
-        console.warn('[Logoto] ImgBB upload error:', err instanceof Error ? err.message : err);
-      }
-    }
-
-    // 2. Freeimage.host (if FREEIMAGE_API_KEY is configured)
-    const freeimageKey = normalizeEnvSecret(process.env.FREEIMAGE_API_KEY);
-    if (freeimageKey) {
-      try {
-        const freeForm = new FormData();
-        freeForm.append('key', freeimageKey);
-        freeForm.append('action', 'upload');
-        freeForm.append('source', new Blob([new Uint8Array(buf)], { type: mime }), filename);
-        freeForm.append('format', 'json');
-
-        const freeResp = await fetch('https://freeimage.host/api/1/upload', {
-          method: 'POST',
-          body: freeForm,
-          signal: AbortSignal.timeout(25_000),
-        });
-        if (freeResp.ok) {
-          const freeJson = (await freeResp.json()) as {
-            status_code?: number;
-            image?: { url?: string; display_url?: string };
-          };
-          const url = (freeJson.image?.url || freeJson.image?.display_url || '').trim();
-          if (freeJson.status_code === 200 && isSafeImageUrl(url)) {
-            return { url, hostName: 'Freeimage.host' };
-          }
-        }
-        failures.push(`Freeimage:${freeResp.status}`);
-      } catch {
-        failures.push('Freeimage:network');
-      }
-    }
-
-    // 3. Imgur (if IMGUR_CLIENT_ID is configured)
-    const imgurClientId = normalizeEnvSecret(process.env.IMGUR_CLIENT_ID);
-    if (imgurClientId) {
-      try {
-        const imgurForm = new FormData();
-        imgurForm.append('image', new Blob([new Uint8Array(buf)], { type: mime }), filename);
-        imgurForm.append('type', 'file');
-        const imgurResp = await fetch('https://api.imgur.com/3/image', {
-          method: 'POST',
-          headers: { Authorization: `Client-ID ${imgurClientId}` },
-          body: imgurForm,
-          signal: AbortSignal.timeout(25_000),
-        });
-        if (imgurResp.ok) {
-          const imgurJson = (await imgurResp.json()) as {
-            success?: boolean;
-            data?: { link?: string };
-          };
-          const url = (imgurJson.data?.link || '').trim();
-          if (imgurJson.success && isSafeImageUrl(url)) {
-            return { url, hostName: 'Imgur' };
-          }
-        }
-        failures.push(`Imgur:${imgurResp.status}`);
-      } catch {
-        failures.push('Imgur:network');
-      }
-    }
-
-    // 4. sxcu.net (free, permanent, no API key required; respects 4/min rate limit)
-    if (Date.now() >= sxcuBackoffUntil) {
-      try {
-        const sxcuForm = new FormData();
-        sxcuForm.append('file', new Blob([new Uint8Array(buf)], { type: mime }), filename);
-        sxcuForm.append('noembed', '1');
-
-        const sxcuResp = await fetch('https://sxcu.net/api/files/create', {
-          method: 'POST',
-          headers: { 'User-Agent': `LogotoBot/${BOT_VERSION}` },
-          body: sxcuForm,
-          signal: AbortSignal.timeout(25_000),
-        });
-
-        const remaining = sxcuResp.headers.get('x-ratelimit-remaining');
-        const resetAfterSec = Number(
-          sxcuResp.headers.get('x-ratelimit-reset-after') ||
-            sxcuResp.headers.get('retry-after') ||
-            '0'
-        );
-        if (sxcuResp.status === 429 || remaining === '0') {
-          const waitMs =
-            Number.isFinite(resetAfterSec) && resetAfterSec > 0
-              ? Math.min(5 * 60_000, Math.ceil(resetAfterSec * 1000))
-              : SXCU_DEFAULT_BACKOFF_MS;
-          sxcuBackoffUntil = Date.now() + waitMs;
-        }
-
-        if (sxcuResp.ok) {
-          const sxcuJson = (await sxcuResp.json()) as { url?: string };
-          const url = typeof sxcuJson.url === 'string' ? sxcuJson.url.trim() : '';
-          if (isSafeImageUrl(url)) {
-            return { url, hostName: 'sxcu.net' };
-          }
-          failures.push('sxcu:invalid-response');
-        } else {
-          failures.push(`sxcu:${sxcuResp.status}`);
-        }
-      } catch {
-        failures.push('sxcu:network');
-      }
-    } else {
-      failures.push('sxcu:backoff');
-    }
-
-    // 5. Catbox.moe fallback (free, permanent, no API key required; may reject datacenter IPs)
-    try {
-      const form = new FormData();
-      form.append('reqtype', 'fileupload');
-      form.append('fileToUpload', new Blob([new Uint8Array(buf)], { type: mime }), filename);
-
-      const resp = await fetch('https://catbox.moe/user/api.php', {
-        method: 'POST',
-        body: form,
-        signal: AbortSignal.timeout(20_000),
-      });
-      if (resp.ok) {
-        const text = (await resp.text()).trim();
-        if (isSafeImageUrl(text)) {
-          return { url: text, hostName: 'Catbox' };
-        }
-      }
-      failures.push(`Catbox:${resp.status}`);
-    } catch {
-      failures.push('Catbox:network');
-    }
-
-    throw new Error(`Third-party image hosts unavailable (${failures.join(', ') || 'none'}).`);
-  }
+  // Upload helpers (detectImageMagic, uploadToThirdPartyHost, dedupe cache) live in ./imageUploadService.ts
 
   function uploadRateLimitMiddleware(
     req: AuthenticatedRequest,
@@ -1345,30 +1248,22 @@ export function registerDashboardRoutes(
             return;
           }
 
-          await guild.channels.fetch().catch(() => null);
-          const cfg = await getGuildConfig(guild);
-          if (!cfg.logChannel) {
-            res.status(400).json({
-              error:
-                "Initialisez d'abord Logoto sur ce serveur (/setup) pour disposer du salon #log-logoto.",
-            });
+          const channelRes = await resolveGuildLogChannelForUpload(guild);
+          if (!channelRes.ok) {
+            if (channelRes.reason === 'no_log_channel') {
+              res.status(400).json({
+                error:
+                  "Initialisez d'abord Logoto sur ce serveur (/setup) pour disposer du salon #log-logoto.",
+              });
+            } else {
+              res.status(403).json({
+                error: 'Le bot n’a pas la permission Joindre des fichiers dans #log-logoto.',
+              });
+            }
             return;
           }
 
-          const me = guild.members.me ?? (await guild.members.fetchMe().catch(() => null));
-          const perms = me ? cfg.logChannel.permissionsFor(me) : null;
-          if (
-            !perms?.has(PermissionsBitField.Flags.ViewChannel) ||
-            !perms?.has(PermissionsBitField.Flags.SendMessages) ||
-            !perms?.has(PermissionsBitField.Flags.AttachFiles)
-          ) {
-            res.status(403).json({
-              error: 'Le bot n’a pas la permission Joindre des fichiers dans #log-logoto.',
-            });
-            return;
-          }
-
-          resolvedLogChannel = cfg.logChannel;
+          resolvedLogChannel = channelRes.channel;
         }
 
         const imageHash = createHash('sha256').update(buf).digest('hex');
@@ -1402,45 +1297,49 @@ export function registerDashboardRoutes(
 
         if (provider === 'discord' && resolvedLogChannel) {
           recordUploadAttempt(session.user.id, 'discord');
-          try {
-            const attachment = new AttachmentBuilder(buf, { name: safeFilename });
-            const uploaderLabel = session.user.globalName
-              ? `${session.user.globalName} (@${session.user.username})`
-              : `@${session.user.username}`;
-            const sent = await resolvedLogChannel.send({
-              content: `Image upload par ${uploaderLabel} depuis le dashboard`,
-              files: [attachment],
-              allowedMentions: { parse: [] },
-            });
-            const uploadedUrl = sent.attachments.first()?.url ?? '';
-            if (!isSafeImageUrl(uploadedUrl)) {
-              res.status(502).json({ error: 'Discord n’a pas renvoyé de lien valide.' });
-              return;
-            }
-
-            res.json({
-              url: uploadedUrl,
-              provider: 'discord',
-              hostName: `#${resolvedLogChannel.name}`,
-              moderationProvider: moderation.provider,
-            });
-            return;
-          } catch (err) {
-            console.error('[Logoto] Discord image upload error:', err);
+          const uploaderLabel = session.user.globalName
+            ? `${session.user.globalName} (@${session.user.username})`
+            : `@${session.user.username}`;
+          const discordRes = await uploadImageToDiscordChannel(
+            resolvedLogChannel,
+            buf,
+            safeFilename,
+            `Image upload par ${uploaderLabel} depuis le dashboard`
+          );
+          if (!discordRes.ok) {
+            console.error('[Logoto] Discord image upload error:', discordRes.error);
             res.status(502).json({
               error: "Impossible d'envoyer l'image sur Discord.",
             });
             return;
           }
+
+          res.json({
+            url: discordRes.url,
+            provider: 'discord',
+            hostName: discordRes.hostName,
+            isLixiod: false,
+            moderationProvider: moderation.provider,
+          });
+          return;
         }
 
-        // SHA-256 deduplication avoids re-uploading identical files to ImgBB/sxcu.net
-        const cached = thirdPartyDedupeCache.get(imageHash);
-        if (cached && cached.expiresAt > Date.now()) {
+        // SHA-256 deduplication avoids re-uploading identical files to Lixiod/ImgBB/sxcu.net
+        const cached = getCachedThirdPartyUpload(imageHash);
+        if (cached) {
+          const isLixiod = cached.hostName === 'Lixiod' || isLixiodImageUrl(cached.url);
+          if (isLixiod) {
+            recordLixiodUploadOwnership(
+              cached.url,
+              session.user.id,
+              typeof req.query.guildId === 'string' ? req.query.guildId.trim() : undefined
+            );
+          }
           res.json({
             url: cached.url,
             provider: 'thirdparty',
             hostName: cached.hostName,
+            isLixiod,
             deduplicated: true,
             moderationProvider: moderation.provider,
           });
@@ -1450,27 +1349,25 @@ export function registerDashboardRoutes(
         try {
           recordUploadAttempt(session.user.id, 'thirdparty');
           const result = await uploadToThirdPartyHost(buf, safeFilename, detected.mime);
-          if (thirdPartyDedupeCache.size >= DEDUPE_MAX_ENTRIES) {
-            const oldestKey = thirdPartyDedupeCache.keys().next().value;
-            if (oldestKey) thirdPartyDedupeCache.delete(oldestKey);
+          setCachedThirdPartyUpload(imageHash, result.url, result.hostName);
+          const isLixiod = result.hostName === 'Lixiod' || isLixiodImageUrl(result.url);
+          if (isLixiod) {
+            recordLixiodUploadOwnership(
+              result.url,
+              session.user.id,
+              typeof req.query.guildId === 'string' ? req.query.guildId.trim() : undefined
+            );
           }
-          thirdPartyDedupeCache.set(imageHash, {
-            url: result.url,
-            hostName: result.hostName,
-            expiresAt: Date.now() + DEDUPE_TTL_MS,
-          });
           res.json({
             url: result.url,
             provider: 'thirdparty',
             hostName: result.hostName,
+            isLixiod,
             moderationProvider: moderation.provider,
           });
         } catch (err) {
           console.warn('[Logoto] Third-party image upload error:', err);
-          const retryWaitSec =
-            sxcuBackoffUntil > Date.now()
-              ? Math.max(1, Math.ceil((sxcuBackoffUntil - Date.now()) / 1000))
-              : undefined;
+          const retryWaitSec = getSxcuRetryWaitSeconds();
           res.status(502).json({
             code: 'THIRDPARTY_UNAVAILABLE',
             retryAfterSeconds: retryWaitSec,

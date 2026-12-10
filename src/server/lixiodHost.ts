@@ -2,6 +2,7 @@ import path from 'node:path';
 import { isSafeImageUrl } from '../bot/utils/validators.js';
 
 export const LIXIOD_BASE_URL = 'https://data.lixiod.fr.eu.org';
+const LIXIOD_HOST = new URL(LIXIOD_BASE_URL).hostname.toLowerCase();
 
 export interface LixiodFileEntry {
   path: string;
@@ -11,13 +12,19 @@ export interface LixiodFileEntry {
 }
 
 export type LixiodUploadResult =
-  | { ok: true; url: string }
+  | { ok: true; url: string; path: string }
   | {
       ok: false;
       status?: number;
       reason: string;
       backoffMs?: number;
     };
+
+export interface LixiodDeleteResult {
+  ok: boolean;
+  status: number;
+  deletedPath: string;
+}
 
 function sanitizeImageFilename(filename: string): string {
   const base = path.posix.basename(filename).replace(/[^a-zA-Z0-9._-]/g, '_');
@@ -27,7 +34,7 @@ function sanitizeImageFilename(filename: string): string {
   return base;
 }
 
-function sanitizeRelativeFilePath(relativePath: string): string | null {
+export function sanitizeLixiodRelativePath(relativePath: string): string | null {
   const cleaned = relativePath.trim().replace(/^\/+/, '');
   if (!cleaned || cleaned.includes('\\')) return null;
   const segments = cleaned.split('/').filter(Boolean);
@@ -45,6 +52,42 @@ function resolveLixiodUrl(raw: string): string {
   } catch {
     return '';
   }
+}
+
+export function isLixiodImageUrl(rawUrl: string): boolean {
+  if (!isSafeImageUrl(rawUrl)) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return parsed.protocol === 'https:' && parsed.hostname.toLowerCase() === LIXIOD_HOST;
+  } catch {
+    return false;
+  }
+}
+
+export function extractLixiodRelativePath(rawUrlOrPath: string): string | null {
+  const trimmed = rawUrlOrPath.trim();
+  if (!trimmed) return null;
+
+  let candidatePath = trimmed;
+  if (/^https?:\/\//i.test(trimmed)) {
+    if (!isLixiodImageUrl(trimmed)) return null;
+    try {
+      const parsed = new URL(trimmed);
+      candidatePath = decodeURIComponent(parsed.pathname);
+    } catch {
+      return null;
+    }
+  }
+
+  candidatePath = candidatePath.replace(/^\/+/, '');
+  for (const prefix of ['api/v1/files/', 'files/', 'cdn/']) {
+    if (candidatePath.startsWith(prefix)) {
+      candidatePath = candidatePath.slice(prefix.length);
+      break;
+    }
+  }
+
+  return sanitizeLixiodRelativePath(candidatePath);
 }
 
 async function isPublicImageReachable(url: string): Promise<boolean> {
@@ -157,7 +200,8 @@ export async function uploadToLixiod(
 ): Promise<LixiodUploadResult> {
   const cleanName = sanitizeImageFilename(filename);
   const encodedName = encodeURIComponent(cleanName);
-  const endpoint = `${LIXIOD_BASE_URL}/api/v1/files/images/${encodedName}`;
+  const uploadRelPath = `images/${encodedName}`;
+  const endpoint = `${LIXIOD_BASE_URL}/api/v1/files/${uploadRelPath}`;
 
   try {
     const resp = await fetch(endpoint, {
@@ -196,7 +240,7 @@ export async function uploadToLixiod(
     if (locationHeader) {
       const resolvedLoc = resolveLixiodUrl(locationHeader);
       if (isSafeImageUrl(resolvedLoc)) {
-        return { ok: true, url: resolvedLoc };
+        return { ok: true, url: resolvedLoc, path: uploadRelPath };
       }
     }
 
@@ -204,12 +248,12 @@ export async function uploadToLixiod(
     const { explicitUrl, relPath } = extractUrlFromPayload(rawBody);
 
     if (explicitUrl && isSafeImageUrl(explicitUrl)) {
-      return { ok: true, url: explicitUrl };
+      return { ok: true, url: explicitUrl, path: uploadRelPath };
     }
 
     const fallbackCandidates: string[] = [];
     if (relPath) {
-      const safeRel = sanitizeRelativeFilePath(relPath);
+      const safeRel = sanitizeLixiodRelativePath(relPath);
       if (safeRel) {
         fallbackCandidates.push(`${LIXIOD_BASE_URL}/${safeRel}`);
         if (!safeRel.startsWith('files/')) {
@@ -226,7 +270,7 @@ export async function uploadToLixiod(
     const uniqueCandidates = [...new Set(fallbackCandidates)];
     for (const candidate of uniqueCandidates) {
       if (await isPublicImageReachable(candidate)) {
-        return { ok: true, url: candidate };
+        return { ok: true, url: candidate, path: uploadRelPath };
       }
     }
 
@@ -267,19 +311,37 @@ export async function listLixiodFiles(apiKey: string): Promise<LixiodFileEntry[]
     .filter((entry) => Boolean(entry.path));
 }
 
-export async function deleteLixiodFile(relativePath: string, apiKey: string): Promise<boolean> {
-  const safePath = sanitizeRelativeFilePath(relativePath);
+export async function deleteLixiodFile(
+  relativePathOrUrl: string,
+  apiKey: string
+): Promise<LixiodDeleteResult> {
+  const safePath = extractLixiodRelativePath(relativePathOrUrl);
   if (!safePath) {
     throw new Error('Invalid Lixiod file path.');
   }
 
-  const resp = await fetch(`${LIXIOD_BASE_URL}/api/v1/files/${safePath}`, {
-    method: 'DELETE',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-    },
-    signal: AbortSignal.timeout(15_000),
-  });
+  const candidates = [safePath];
+  if (!safePath.startsWith('images/')) {
+    candidates.push(`images/${safePath}`);
+  }
 
-  return resp.ok;
+  let lastStatus = 500;
+  for (const candidate of candidates) {
+    const resp = await fetch(`${LIXIOD_BASE_URL}/api/v1/files/${candidate}`, {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+      },
+      signal: AbortSignal.timeout(15_000),
+    });
+    lastStatus = resp.status;
+    if (resp.ok) {
+      return { ok: true, status: resp.status, deletedPath: candidate };
+    }
+    if (resp.status !== 404) {
+      return { ok: false, status: resp.status, deletedPath: candidate };
+    }
+  }
+
+  return { ok: false, status: lastStatus, deletedPath: candidates[0] };
 }

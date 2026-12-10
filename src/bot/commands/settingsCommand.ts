@@ -52,6 +52,9 @@ import {
   syncRestoreRoleOverwrites,
 } from '../services/guildConfigService.js';
 import { BOT_FOOTER_TEXT } from '../../shared/version.js';
+import { MAX_IMAGE_UPLOAD_BYTES, MAX_IMAGE_UPLOAD_MB } from '../../shared/uploadLimits.js';
+import { formatModerationRejectionMessage } from '../../server/imageModeration.js';
+import { uploadImageFromDiscordSettings } from '../../server/imageUploadService.js';
 import { PRIMARY_COLOR, type EventType, type SupportedLocale } from '../types.js';
 import {
   checkBotGuildPermissions,
@@ -81,9 +84,28 @@ function sanitizeExportSingleLine(raw: string): string {
 }
 
 const activeImportCollectors = new Map<string, MessageCollector>();
+const activeImageUploadCollectors = new Map<string, MessageCollector>();
 
 function importKey(guildId: string, userId: string): string {
   return `${guildId}:${userId}`;
+}
+
+function stopUserCollectors(guildId: string, userId: string, reason = 'replaced'): void {
+  const key = importKey(guildId, userId);
+  const importCollector = activeImportCollectors.get(key);
+  if (importCollector) {
+    activeImportCollectors.delete(key);
+    if (!importCollector.ended) {
+      importCollector.stop(reason);
+    }
+  }
+  const imgCollector = activeImageUploadCollectors.get(key);
+  if (imgCollector) {
+    activeImageUploadCollectors.delete(key);
+    if (!imgCollector.ended) {
+      imgCollector.stop(reason);
+    }
+  }
 }
 
 export function clearGuildImportCollectors(guildId: string): void {
@@ -91,6 +113,14 @@ export function clearGuildImportCollectors(guildId: string): void {
   for (const [key, collector] of activeImportCollectors.entries()) {
     if (key.startsWith(prefix)) {
       activeImportCollectors.delete(key);
+      if (!collector.ended) {
+        collector.stop('guild_left');
+      }
+    }
+  }
+  for (const [key, collector] of activeImageUploadCollectors.entries()) {
+    if (key.startsWith(prefix)) {
+      activeImageUploadCollectors.delete(key);
       if (!collector.ended) {
         collector.stop('guild_left');
       }
@@ -392,16 +422,32 @@ function buildCreateEventPayload(
   const ready = Boolean(
     draft.type && draft.month && draft.day && isValidDayForMonth(draft.day, draft.month)
   );
+  const isImageEvent = Boolean(draft.type && draft.type !== 'n');
   const btnRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
       .setCustomId('settings:create_day_btn')
       .setLabel(t(locale, 'createEventDayBtn'))
       .setStyle(ButtonStyle.Primary),
-    new ButtonBuilder()
-      .setCustomId('settings:create_value_btn')
-      .setLabel(t(locale, 'createEventEnterValueBtn'))
-      .setStyle(ButtonStyle.Success)
-      .setDisabled(!ready),
+    ...(isImageEvent
+      ? [
+          new ButtonBuilder()
+            .setCustomId('settings:create_upload_btn')
+            .setLabel(t(locale, 'createEventUploadImgBtn'))
+            .setStyle(ButtonStyle.Success)
+            .setDisabled(!ready),
+          new ButtonBuilder()
+            .setCustomId('settings:create_value_btn')
+            .setLabel(t(locale, 'createEventPasteUrlBtn'))
+            .setStyle(ButtonStyle.Secondary)
+            .setDisabled(!ready),
+        ]
+      : [
+          new ButtonBuilder()
+            .setCustomId('settings:create_value_btn')
+            .setLabel(t(locale, 'createEventEnterValueBtn'))
+            .setStyle(ButtonStyle.Success)
+            .setDisabled(!ready),
+        ]),
     new ButtonBuilder()
       .setCustomId('settings:home')
       .setLabel(t(locale, 'back'))
@@ -509,10 +555,23 @@ function buildEventDetailPayload(
   );
 
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
-    new ButtonBuilder()
-      .setCustomId(`settings:event_edit_value_btn:${channel.id}`)
-      .setLabel(t(locale, 'manageBtnEditValue'))
-      .setStyle(ButtonStyle.Primary),
+    ...(parsed.type !== 'n'
+      ? [
+          new ButtonBuilder()
+            .setCustomId(`settings:event_edit_upload_btn:${channel.id}`)
+            .setLabel(t(locale, 'manageBtnUploadImage'))
+            .setStyle(ButtonStyle.Primary),
+          new ButtonBuilder()
+            .setCustomId(`settings:event_edit_value_btn:${channel.id}`)
+            .setLabel(t(locale, 'manageBtnEditUrl'))
+            .setStyle(ButtonStyle.Secondary),
+        ]
+      : [
+          new ButtonBuilder()
+            .setCustomId(`settings:event_edit_value_btn:${channel.id}`)
+            .setLabel(t(locale, 'manageBtnEditValue'))
+            .setStyle(ButtonStyle.Primary),
+        ]),
     new ButtonBuilder()
       .setCustomId(`settings:event_edit_dt_btn:${channel.id}`)
       .setLabel(t(locale, 'manageBtnEditDateType'))
@@ -528,6 +587,239 @@ function buildEventDetailPayload(
   );
 
   return { embeds: [embed], components: [row] };
+}
+
+async function startDiscordImageUploadFlow(params: {
+  interaction: ButtonInteraction;
+  guild: Guild;
+  locale: SupportedLocale;
+  userId: string;
+  mode: 'create' | 'edit';
+  eventSpec: { type: EventType; day: number; month: number; channelId?: string };
+}): Promise<void> {
+  const { interaction, guild, locale, userId, mode, eventSpec } = params;
+  const channel = interaction.channel;
+  const channelName = buildEventChannelName(eventSpec.type, eventSpec.day, eventSpec.month);
+  const backCustomId =
+    mode === 'edit' && eventSpec.channelId
+      ? `settings:event_detail:${eventSpec.channelId}`
+      : 'settings:home';
+  const cancelCustomId =
+    mode === 'edit' && eventSpec.channelId
+      ? `settings:img_upload_cancel:edit:${eventSpec.channelId}`
+      : 'settings:img_upload_cancel:create';
+
+  if (!channel || !('createMessageCollector' in channel)) {
+    await interaction.reply({
+      content: t(locale, 'imgUploadNoChannel'),
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  stopUserCollectors(guild.id, userId, 'replaced');
+  const key = importKey(guild.id, userId);
+
+  const promptEmbed = withVersionFooter(
+    new EmbedBuilder()
+      .setColor(PRIMARY_COLOR)
+      .setTitle(t(locale, 'imgUploadPromptTitle', { channelName }))
+      .setDescription(t(locale, 'imgUploadPromptDesc', { maxMb: MAX_IMAGE_UPLOAD_MB }))
+  );
+
+  const cancelRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(cancelCustomId)
+      .setLabel(t(locale, 'cancel'))
+      .setStyle(ButtonStyle.Secondary)
+  );
+
+  await interaction.update({
+    embeds: [promptEmbed],
+    components: [cancelRow],
+  });
+
+  const collector = channel.createMessageCollector({
+    filter: (m) => m.author.id === userId && m.attachments.size > 0,
+    max: 1,
+    time: 120_000,
+  });
+
+  activeImageUploadCollectors.set(key, collector);
+
+  const backRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(backCustomId)
+      .setLabel(t(locale, 'back'))
+      .setStyle(ButtonStyle.Secondary)
+  );
+
+  const renderError = async (description: string) => {
+    await interaction
+      .editReply({
+        embeds: [
+          withVersionFooter(
+            new EmbedBuilder()
+              .setColor(0xed4245)
+              .setTitle(t(locale, 'imgUploadPromptTitle', { channelName }))
+              .setDescription(description)
+          ),
+        ],
+        components: [backRow],
+      })
+      .catch(() => {});
+  };
+
+  collector.on('collect', async (msg) => {
+    if (activeImageUploadCollectors.get(key) === collector) {
+      activeImageUploadCollectors.delete(key);
+    }
+
+    const attachment = msg.attachments.first();
+    if (!attachment || attachment.size === 0 || attachment.size > MAX_IMAGE_UPLOAD_BYTES) {
+      await msg.delete().catch(() => {});
+      await renderError(t(locale, 'imgUploadTooLarge', { maxMb: MAX_IMAGE_UPLOAD_MB }));
+      return;
+    }
+
+    let buf: Buffer;
+    try {
+      const parsedUrl = new URL(attachment.url);
+      if (
+        parsedUrl.protocol !== 'https:' ||
+        !ALLOWED_DISCORD_CDN_HOSTS.has(parsedUrl.hostname.toLowerCase())
+      ) {
+        await msg.delete().catch(() => {});
+        await renderError(t(locale, 'imgUploadInvalidFormat'));
+        return;
+      }
+
+      // Download attachment buffer BEFORE deleting the message so Discord CDN URL remains valid
+      const resp = await fetch(parsedUrl.toString(), {
+        signal: AbortSignal.timeout(20_000),
+      });
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      const arr = await resp.arrayBuffer();
+      buf = Buffer.from(arr);
+    } catch (err) {
+      await msg.delete().catch(() => {});
+      console.error('[Logoto] Discord /settings image download failed:', err);
+      await renderError(t(locale, 'imgUploadFailed'));
+      return;
+    }
+
+    await msg.delete().catch(() => {});
+
+    if (buf.byteLength === 0 || buf.byteLength > MAX_IMAGE_UPLOAD_BYTES) {
+      await renderError(t(locale, 'imgUploadTooLarge', { maxMb: MAX_IMAGE_UPLOAD_MB }));
+      return;
+    }
+
+    await interaction
+      .editReply({
+        embeds: [
+          withVersionFooter(
+            new EmbedBuilder()
+              .setColor(PRIMARY_COLOR)
+              .setTitle(t(locale, 'imgUploadPromptTitle', { channelName }))
+              .setDescription(t(locale, 'imgUploadProcessing'))
+          ),
+        ],
+        components: [],
+      })
+      .catch(() => {});
+
+    const uploadRes = await uploadImageFromDiscordSettings({
+      guild,
+      userId,
+      uploaderTag: interaction.user.username,
+      buf,
+    });
+
+    if (!uploadRes.ok) {
+      if (uploadRes.reason === 'invalid_format') {
+        await renderError(t(locale, 'imgUploadInvalidFormat'));
+      } else if (uploadRes.reason === 'moderation_rejected') {
+        await renderError(formatModerationRejectionMessage(locale, uploadRes.categories ?? []));
+      } else if (uploadRes.reason === 'moderation_unavailable') {
+        await renderError(t(locale, 'imgUploadModerationUnavailable'));
+      } else {
+        await renderError(t(locale, 'imgUploadFailed'));
+      }
+      return;
+    }
+
+    if (mode === 'create') {
+      const { channel: evChannel, created, deferred, syncAt } = await upsertEvent(guild, {
+        type: eventSpec.type,
+        day: eventSpec.day,
+        month: eventSpec.month,
+        value: uploadRes.url,
+      });
+
+      clearSettingsSession(guild.id, userId);
+
+      const savedBase = t(locale, created ? 'imgUploadSavedCreated' : 'imgUploadSavedUpdated', {
+        channel: `<#${evChannel.id}>`,
+        channelName,
+        host: uploadRes.hostName,
+      });
+      const deferredNote = deferred
+        ? `\n\n${t(locale, 'eventSavedDeferredNote', { when: formatDiscordRelativeTime(syncAt) })}`
+        : '';
+
+      const doneEmbed = withVersionFooter(
+        new EmbedBuilder()
+          .setColor(PRIMARY_COLOR)
+          .setTitle(t(locale, 'eventSavedTitle'))
+          .setDescription(`${savedBase}${deferredNote}`)
+      );
+
+      const homeRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
+        new ButtonBuilder()
+          .setCustomId('settings:home')
+          .setLabel(t(locale, 'back'))
+          .setStyle(ButtonStyle.Primary)
+      );
+
+      await interaction.editReply({ embeds: [doneEmbed], components: [homeRow] }).catch(() => {});
+      return;
+    }
+
+    if (eventSpec.channelId) {
+      await updateEventChannel(guild, eventSpec.channelId, { value: uploadRes.url });
+      const detail = buildEventDetailPayload(guild, locale, eventSpec.channelId);
+      if (detail) {
+        await interaction.editReply(detail).catch(() => {});
+        return;
+      }
+    }
+
+    await interaction.editReply(await buildMainSettingsPayload(guild, locale)).catch(() => {});
+  });
+
+  collector.on('end', (_collected, reason) => {
+    if (activeImageUploadCollectors.get(key) === collector) {
+      activeImageUploadCollectors.delete(key);
+    }
+    if (reason === 'time') {
+      void interaction
+        .editReply({
+          embeds: [
+            withVersionFooter(
+              new EmbedBuilder()
+                .setColor(PRIMARY_COLOR)
+                .setTitle(t(locale, 'imgUploadPromptTitle', { channelName }))
+                .setDescription(t(locale, 'imgUploadTimeout'))
+            ),
+          ],
+          components: [backRow],
+        })
+        .catch(() => {});
+    }
+  });
 }
 
 function buildEditDateTypePayload(
@@ -825,6 +1117,7 @@ export async function handleSettingsInteraction(
 
   if (interaction.isButton()) {
     if (cid === 'settings:home') {
+      stopUserCollectors(guild.id, userId, 'navigated_home');
       clearSettingsSession(guild.id, userId);
       await interaction.update(await buildMainSettingsPayload(guild, locale));
       return true;
@@ -1211,6 +1504,38 @@ export async function handleSettingsInteraction(
       return true;
     }
 
+    if (cid === 'settings:create_upload_btn') {
+      const draft = getSettingsSession(guild.id, userId);
+      if (!draft || draft.mode !== 'create' || !draft.type || !draft.month || !draft.day || draft.type === 'n') {
+        await interaction.reply({
+          content: t(locale, 'createEventMissingFields'),
+          flags: MessageFlags.Ephemeral,
+        });
+        return true;
+      }
+      if (!isValidDayForMonth(draft.day, draft.month)) {
+        await interaction.reply({
+          content: t(locale, 'invalidDayForMonth', {
+            day: draft.day,
+            month: getMonthName(locale, draft.month),
+            maxDay: getMaxDaysInMonth(draft.month),
+          }),
+          flags: MessageFlags.Ephemeral,
+        });
+        return true;
+      }
+
+      await startDiscordImageUploadFlow({
+        interaction,
+        guild,
+        locale,
+        userId,
+        mode: 'create',
+        eventSpec: { type: draft.type, day: draft.day, month: draft.month },
+      });
+      return true;
+    }
+
     if (cid === 'settings:create_value_btn') {
       const draft = getSettingsSession(guild.id, userId);
       if (!draft || draft.mode !== 'create' || !draft.type || !draft.month || !draft.day) {
@@ -1258,6 +1583,81 @@ export async function handleSettingsInteraction(
         return true;
       }
       await interaction.update(detail);
+      return true;
+    }
+
+    if (cid.startsWith('settings:img_upload_cancel:')) {
+      const parts = cid.split(':');
+      const mode = parts[2];
+      const targetChannelId = parts[3];
+      const key = importKey(guild.id, userId);
+      const collector = activeImageUploadCollectors.get(key);
+      if (collector) {
+        activeImageUploadCollectors.delete(key);
+        if (!collector.ended) {
+          collector.stop('cancelled');
+        }
+      }
+
+      if (mode === 'edit' && targetChannelId) {
+        const detail = buildEventDetailPayload(guild, locale, targetChannelId);
+        if (detail) {
+          await interaction.update(detail);
+          return true;
+        }
+      } else if (mode === 'create') {
+        const draft = getSettingsSession(guild.id, userId);
+        if (draft && draft.mode === 'create') {
+          await interaction.update(buildCreateEventPayload(guild, locale, draft));
+          return true;
+        }
+      }
+
+      await interaction.update({
+        embeds: [
+          withVersionFooter(
+            new EmbedBuilder()
+              .setColor(PRIMARY_COLOR)
+              .setTitle(t(locale, 'settingsTitle', { guild: guild.name }))
+              .setDescription(t(locale, 'imgUploadCancelled'))
+          ),
+        ],
+        components: [
+          new ActionRowBuilder<ButtonBuilder>().addComponents(
+            new ButtonBuilder()
+              .setCustomId('settings:home')
+              .setLabel(t(locale, 'back'))
+              .setStyle(ButtonStyle.Secondary)
+          ),
+        ],
+      });
+      return true;
+    }
+
+    if (cid.startsWith('settings:event_edit_upload_btn:')) {
+      const channelId = cid.split(':')[2];
+      const ch = guild.channels.cache.get(channelId);
+      const pending = ch ? getPendingChannelMeta(ch.id) : null;
+      const effectiveName = pending?.name ?? ch?.name ?? '';
+      const parsed = effectiveName ? parseEventChannelName(effectiveName) : null;
+      if (!ch || !parsed || parsed.type === 'n' || !('topic' in ch)) {
+        await interaction.reply({ content: t(locale, 'sessionExpired'), flags: MessageFlags.Ephemeral });
+        return true;
+      }
+
+      await startDiscordImageUploadFlow({
+        interaction,
+        guild,
+        locale,
+        userId,
+        mode: 'edit',
+        eventSpec: {
+          type: parsed.type,
+          day: parsed.day,
+          month: parsed.month,
+          channelId: ch.id,
+        },
+      });
       return true;
     }
 

@@ -178,6 +178,8 @@ const MESSAGES = {
     boostWarningBanner: "⚠️ **Boost requis** : Ce serveur est au niveau **{tier}**. Une **bannière** nécessite le **Boost Niveau 2** pour s'appliquer, mais vous pouvez tout de même enregistrer l'événement.",
     boostWarningSplash: "⚠️ **Boost requis** : Ce serveur est au niveau **{tier}**. Une **image d'invitation (splash)** nécessite le **Boost Niveau 1** pour s'appliquer, mais vous pouvez tout de même enregistrer l'événement.",
     createEventEnterValueBtn: "Saisir la valeur",
+    createEventUploadImgBtn: "Envoyer une image",
+    createEventPasteUrlBtn: "Coller un lien",
     createEventMissingFields: "Veuillez sélectionner un type, un mois et un jour avant de saisir la valeur.",
     eventValueModalTitle: "Valeur de l'événement ({channelName})",
     eventValueModalNameLabel: "Nouveau nom du serveur (2 à 100 caractères)",
@@ -188,6 +190,20 @@ const MESSAGES = {
     eventSavedCreated: "Le salon {channel} (`{channelName}`) a été créé avec la valeur :\n`{value}`",
     eventSavedUpdated: "Le salon {channel} (`{channelName}`) a été mis à jour avec la valeur :\n`{value}`",
     eventSavedDeferredNote: "⏳ File d'attente intelligente (anti-spam Discord) : ce changement sera synchronisé sur Discord {when}.",
+    imgUploadPromptTitle: "Envoyer une image — {channelName}",
+    imgUploadPromptDesc:
+      "Envoyez votre image (`PNG`, `JPG`, `GIF` ou `WEBP`, max **{maxMb} Mo**) en pièce jointe dans ce salon dans les **2 prochaines minutes**.\n\n" +
+      "Votre message sera supprimé automatiquement après réception.",
+    imgUploadNoChannel: "Impossible d'attendre une image dans ce salon.",
+    imgUploadProcessing: "Vérification et hébergement de l'image en cours…",
+    imgUploadTimeout: "Délai d'envoi expiré (aucune image reçue).",
+    imgUploadCancelled: "Envoi d'image annulé.",
+    imgUploadTooLarge: "Image trop volumineuse (max {maxMb} Mo).",
+    imgUploadInvalidFormat: "Format invalide. Envoyez uniquement une image PNG, JPG, GIF ou WEBP.",
+    imgUploadModerationUnavailable: "La modération automatique est indisponible pour l'hébergement tiers et `#log-logoto` n'est pas accessible.",
+    imgUploadFailed: "Impossible d'héberger cette image pour le moment. Réessayez plus tard ou collez un lien HTTPS.",
+    imgUploadSavedCreated: "Le salon {channel} (`{channelName}`) a été créé avec votre image hébergée sur **{host}**.",
+    imgUploadSavedUpdated: "Le salon {channel} (`{channelName}`) a été mis à jour avec votre image hébergée sur **{host}**.",
 
     // Export / Import
     exportTitle: "Exportation des données Logoto",
@@ -223,6 +239,8 @@ const MESSAGES = {
       "**Date** : {date}\n" +
       "**Valeur** : `{value}`",
     manageBtnEditValue: "Modifier la valeur",
+    manageBtnUploadImage: "Envoyer une image",
+    manageBtnEditUrl: "Modifier le lien",
     manageBtnEditDateType: "Modifier date / type",
     manageBtnDelete: "Supprimer",
     editDateTypeTitle: "Modifier la date ou le type — {channelName}",
@@ -391,6 +409,8 @@ const MESSAGES = {
     boostWarningBanner: "⚠️ **Boost required**: This server is Boost Level **{tier}**. A **banner** requires **Boost Level 2** to apply, though you can still save this event.",
     boostWarningSplash: "⚠️ **Boost required**: This server is Boost Level **{tier}**. An **invite splash** requires **Boost Level 1** to apply, though you can still save this event.",
     createEventEnterValueBtn: "Enter value",
+    createEventUploadImgBtn: "Upload image",
+    createEventPasteUrlBtn: "Paste link",
     createEventMissingFields: "Please select a type, month, and day before entering the value.",
     eventValueModalTitle: "Event Value ({channelName})",
     eventValueModalNameLabel: "New server name (2 to 100 characters)",
@@ -401,6 +421,20 @@ const MESSAGES = {
     eventSavedCreated: "Channel {channel} (`{channelName}`) has been created with value:\n`{value}`",
     eventSavedUpdated: "Channel {channel} (`{channelName}`) has been updated with value:\n`{value}`",
     eventSavedDeferredNote: "⏳ Smart queue (Discord anti-spam): this change will sync to Discord {when}.",
+    imgUploadPromptTitle: "Upload Image — {channelName}",
+    imgUploadPromptDesc:
+      "Send your image (`PNG`, `JPG`, `GIF`, or `WEBP`, max **{maxMb} MB**) as an attachment in this channel within the **next 2 minutes**.\n\n" +
+      "Your message will be deleted automatically after receipt.",
+    imgUploadNoChannel: "Unable to wait for an image in this channel.",
+    imgUploadProcessing: "Checking and hosting your image…",
+    imgUploadTimeout: "Image upload timed out (no image received).",
+    imgUploadCancelled: "Image upload cancelled.",
+    imgUploadTooLarge: "Image too large (max {maxMb} MB).",
+    imgUploadInvalidFormat: "Invalid format. Please send only a PNG, JPG, GIF, or WEBP image.",
+    imgUploadModerationUnavailable: "Auto-moderation is unavailable for third-party hosts and `#log-logoto` is not accessible.",
+    imgUploadFailed: "Failed to host this image right now. Try again later or paste an HTTPS link.",
+    imgUploadSavedCreated: "Channel {channel} (`{channelName}`) has been created with your image hosted on **{host}**.",
+    imgUploadSavedUpdated: "Channel {channel} (`{channelName}`) has been updated with your image hosted on **{host}**.",
 
     // Export / Import
     exportTitle: "Logoto Data Export",
@@ -436,6 +470,8 @@ const MESSAGES = {
       "**Date**: {date}\n" +
       "**Value**: `{value}`",
     manageBtnEditValue: "Edit value",
+    manageBtnUploadImage: "Upload image",
+    manageBtnEditUrl: "Edit link",
     manageBtnEditDateType: "Edit date / type",
     manageBtnDelete: "Delete",
     editDateTypeTitle: "Edit Date or Type — {channelName}",
