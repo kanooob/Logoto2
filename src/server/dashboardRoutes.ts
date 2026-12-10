@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { AttachmentBuilder, EmbedBuilder, PermissionsBitField, type Client, type Guild } from 'discord.js';
 import express, { type Express, type NextFunction, type Response } from 'express';
 import { BOT_VERSION } from '../shared/version.js';
@@ -45,6 +45,7 @@ import {
   requireDiscordAuth,
   type AuthenticatedRequest,
 } from './auth.js';
+import { uploadToLixiod } from './lixiodHost.js';
 
 const MAX_IMPORT_ENTRIES = 500;
 
@@ -748,7 +749,7 @@ export function registerDashboardRoutes(
     limit: MAX_UPLOAD_BYTES,
   });
 
-  // Anti-spam protection for third-party hosts (ImgBB / Freeimage / Imgur / sxcu.net / Catbox) and Discord uploads
+  // Anti-spam protection for third-party hosts (Lixiod / ImgBB / Freeimage / Imgur / sxcu.net / Catbox) and Discord uploads
   type UploadProvider = 'thirdparty' | 'discord';
   const UPLOAD_LIMITS: Record<
     UploadProvider,
@@ -779,6 +780,7 @@ export function registerDashboardRoutes(
   const activeUploadsByUser = new Set<string>();
   const userUploadTimestamps = new Map<string, number[]>();
   let globalThirdPartyTimestamps: number[] = [];
+  let lixiodBackoffUntil = 0;
   let imgbbBackoffUntil = 0;
   let sxcuBackoffUntil = 0;
   const thirdPartyDedupeCache = new Map<
@@ -978,7 +980,25 @@ export function registerDashboardRoutes(
   ): Promise<{ url: string; hostName: string }> {
     const failures: string[] = [];
 
-    // 1. ImgBB (if IMGBB_API_KEY is configured)
+    // 1. Lixiod (data.lixiod.fr.eu.org, if LIXIOD_API_KEY is configured)
+    const lixiodKey = normalizeEnvSecret(process.env.LIXIOD_API_KEY);
+    if (lixiodKey) {
+      if (Date.now() >= lixiodBackoffUntil) {
+        const lixiodRes = await uploadToLixiod(buf, filename, mime, lixiodKey);
+        if (lixiodRes.ok) {
+          return { url: lixiodRes.url, hostName: 'Lixiod' };
+        }
+        failures.push(lixiodRes.reason);
+        if (lixiodRes.backoffMs) {
+          lixiodBackoffUntil = Date.now() + lixiodRes.backoffMs;
+        }
+        console.warn(`[Logoto] Lixiod upload failed (${lixiodRes.reason}).`);
+      } else {
+        failures.push('Lixiod:backoff');
+      }
+    }
+
+    // 2. ImgBB (if IMGBB_API_KEY is configured)
     const imgbbKey = normalizeEnvSecret(process.env.IMGBB_API_KEY);
     if (imgbbKey && Date.now() >= imgbbBackoffUntil) {
       try {
@@ -1248,7 +1268,7 @@ export function registerDashboardRoutes(
           return;
         }
 
-        const safeFilename = `logoto-${Date.now()}.${detected.ext}`;
+        const safeFilename = `logoto-${Date.now()}-${randomBytes(3).toString('hex')}.${detected.ext}`;
 
         if (provider === 'discord') {
           const guildId = typeof req.query.guildId === 'string' ? req.query.guildId.trim() : '';

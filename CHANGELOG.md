@@ -1,5 +1,9 @@
 # Changelog
 
+## [2.2.0] - 2026-12-10 (Mineur)
+
+- Ajout de l'hébergeur d'images tiers Lixiod (data.lixiod.fr.eu.org) via LIXIOD_API_KEY
+
 ## [2.1.1] - 2026-12-01 (Patch)
 
 - Sécurisation OAuth2/SSRF/Express et corrections de logique
