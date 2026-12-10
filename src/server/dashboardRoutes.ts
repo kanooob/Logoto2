@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { AttachmentBuilder, EmbedBuilder, PermissionsBitField, type Client, type Guild } from 'discord.js';
 import express, { type Express, type NextFunction, type Response } from 'express';
+import { MAX_IMAGE_UPLOAD_BYTES, MAX_IMAGE_UPLOAD_MB } from '../shared/uploadLimits.js';
 import { BOT_VERSION } from '../shared/version.js';
 import { followAnnouncementsInLogChannel } from '../bot/commands/setupCommand.js';
 import { t } from '../bot/i18n/index.js';
@@ -45,6 +46,10 @@ import {
   requireDiscordAuth,
   type AuthenticatedRequest,
 } from './auth.js';
+import {
+  formatModerationRejectionMessage,
+  moderateUploadedImage,
+} from './imageModeration.js';
 import { uploadToLixiod } from './lixiodHost.js';
 
 const MAX_IMPORT_ENTRIES = 500;
@@ -743,7 +748,7 @@ export function registerDashboardRoutes(
   );
 
   // Direct image upload (to Discord #log-logoto or free third-party host)
-  const MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
+  const MAX_UPLOAD_BYTES = MAX_IMAGE_UPLOAD_BYTES;
   const rawImageParser = express.raw({
     type: '*/*',
     limit: MAX_UPLOAD_BYTES,
@@ -1221,10 +1226,41 @@ export function registerDashboardRoutes(
     requireDiscordAuth,
     uploadRateLimitMiddleware,
     (req, res, next) => {
+      const reqLocale = req.query.locale === 'en' ? 'en' : 'fr';
+      const contentLengthRaw = req.headers['content-length'];
+      if (typeof contentLengthRaw === 'string') {
+        const contentLength = Number(contentLengthRaw);
+        if (Number.isFinite(contentLength) && contentLength > MAX_UPLOAD_BYTES) {
+          res.status(413).json({
+            code: 'FILE_TOO_LARGE',
+            error:
+              reqLocale === 'en'
+                ? `Image too large (max ${MAX_IMAGE_UPLOAD_MB} MB).`
+                : `Image trop volumineuse (max ${MAX_IMAGE_UPLOAD_MB} Mo).`,
+          });
+          return;
+        }
+      }
+
       rawImageParser(req, res, (err) => {
         if (err) {
+          const typedErr = err as { type?: string; status?: number };
+          const isTooLarge = typedErr.type === 'entity.too.large' || typedErr.status === 413;
+          if (isTooLarge) {
+            res.status(413).json({
+              code: 'FILE_TOO_LARGE',
+              error:
+                reqLocale === 'en'
+                  ? `Image too large (max ${MAX_IMAGE_UPLOAD_MB} MB).`
+                  : `Image trop volumineuse (max ${MAX_IMAGE_UPLOAD_MB} Mo).`,
+            });
+            return;
+          }
           res.status(400).json({
-            error: 'Fichier invalide ou trop volumineux (max 8 Mo, PNG/JPG/GIF/WEBP).',
+            error:
+              reqLocale === 'en'
+                ? `Invalid or oversized file (max ${MAX_IMAGE_UPLOAD_MB} MB, PNG/JPG/GIF/WEBP).`
+                : `Fichier invalide ou trop volumineux (max ${MAX_IMAGE_UPLOAD_MB} Mo, PNG/JPG/GIF/WEBP).`,
           });
           return;
         }
@@ -1252,24 +1288,35 @@ export function registerDashboardRoutes(
       try {
         const buf = Buffer.isBuffer(req.body) ? req.body : null;
         if (!buf || buf.length === 0) {
-          res.status(400).json({ error: 'Aucune donnée image reçue.' });
+          res.status(400).json({
+            error: reqLocale === 'en' ? 'No image data received.' : 'Aucune donnée image reçue.',
+          });
           return;
         }
         if (buf.length > MAX_UPLOAD_BYTES) {
-          res.status(400).json({ error: 'Image trop volumineuse (max 8 Mo).' });
+          res.status(413).json({
+            code: 'FILE_TOO_LARGE',
+            error:
+              reqLocale === 'en'
+                ? `Image too large (max ${MAX_IMAGE_UPLOAD_MB} MB).`
+                : `Image trop volumineuse (max ${MAX_IMAGE_UPLOAD_MB} Mo).`,
+          });
           return;
         }
 
         const detected = detectImageMagic(buf);
         if (!detected) {
           res.status(400).json({
-            error: 'Format non supporté. Utilisez un fichier PNG, JPG, GIF ou WEBP.',
+            error:
+              reqLocale === 'en'
+                ? 'Unsupported format. Use a PNG, JPG, GIF, or WEBP file.'
+                : 'Format non supporté. Utilisez un fichier PNG, JPG, GIF ou WEBP.',
           });
           return;
         }
 
-        const safeFilename = `logoto-${Date.now()}-${randomBytes(3).toString('hex')}.${detected.ext}`;
-
+        // Pre-validate Discord target & permissions before invoking image moderation API
+        let resolvedLogChannel: Awaited<ReturnType<typeof getGuildConfig>>['logChannel'] = null;
         if (provider === 'discord') {
           const guildId = typeof req.query.guildId === 'string' ? req.query.guildId.trim() : '';
           if (!/^\d{15,22}$/.test(guildId)) {
@@ -1321,13 +1368,46 @@ export function registerDashboardRoutes(
             return;
           }
 
+          resolvedLogChannel = cfg.logChannel;
+        }
+
+        const imageHash = createHash('sha256').update(buf).digest('hex');
+
+        // Automated free image moderation (OpenAI omni-moderation-latest / Sightengine / Hugging Face)
+        const moderation = await moderateUploadedImage(buf, detected.mime, imageHash);
+        if (moderation.status === 'rejected') {
+          if (!moderation.cached) {
+            recordUploadAttempt(session.user.id, provider);
+          }
+          res.status(422).json({
+            code: 'IMAGE_MODERATION_REJECTED',
+            categories: moderation.categories,
+            error: formatModerationRejectionMessage(reqLocale, moderation.categories),
+          });
+          return;
+        }
+
+        if (moderation.status === 'unavailable') {
+          res.status(503).json({
+            code: 'IMAGE_MODERATION_UNAVAILABLE',
+            error:
+              reqLocale === 'en'
+                ? 'Automated image moderation is temporarily unavailable. Please try again later or paste an HTTPS link.'
+                : "La modération automatique des images est momentanément indisponible. Réessayez plus tard ou collez un lien HTTPS.",
+          });
+          return;
+        }
+
+        const safeFilename = `logoto-${Date.now()}-${randomBytes(3).toString('hex')}.${detected.ext}`;
+
+        if (provider === 'discord' && resolvedLogChannel) {
           recordUploadAttempt(session.user.id, 'discord');
           try {
             const attachment = new AttachmentBuilder(buf, { name: safeFilename });
             const uploaderLabel = session.user.globalName
               ? `${session.user.globalName} (@${session.user.username})`
               : `@${session.user.username}`;
-            const sent = await cfg.logChannel.send({
+            const sent = await resolvedLogChannel.send({
               content: `Image upload par ${uploaderLabel} depuis le dashboard`,
               files: [attachment],
               allowedMentions: { parse: [] },
@@ -1341,7 +1421,8 @@ export function registerDashboardRoutes(
             res.json({
               url: uploadedUrl,
               provider: 'discord',
-              hostName: `#${cfg.logChannel.name}`,
+              hostName: `#${resolvedLogChannel.name}`,
+              moderationProvider: moderation.provider,
             });
             return;
           } catch (err) {
@@ -1354,7 +1435,6 @@ export function registerDashboardRoutes(
         }
 
         // SHA-256 deduplication avoids re-uploading identical files to ImgBB/sxcu.net
-        const imageHash = createHash('sha256').update(buf).digest('hex');
         const cached = thirdPartyDedupeCache.get(imageHash);
         if (cached && cached.expiresAt > Date.now()) {
           res.json({
@@ -1362,6 +1442,7 @@ export function registerDashboardRoutes(
             provider: 'thirdparty',
             hostName: cached.hostName,
             deduplicated: true,
+            moderationProvider: moderation.provider,
           });
           return;
         }
@@ -1382,6 +1463,7 @@ export function registerDashboardRoutes(
             url: result.url,
             provider: 'thirdparty',
             hostName: result.hostName,
+            moderationProvider: moderation.provider,
           });
         } catch (err) {
           console.warn('[Logoto] Third-party image upload error:', err);

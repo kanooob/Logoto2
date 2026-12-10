@@ -22,6 +22,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { MAX_IMAGE_UPLOAD_BYTES, MAX_IMAGE_UPLOAD_MB } from '../../shared/uploadLimits';
 import type { EventCategory, WebLocale } from '../types';
 import {
   buildEventChannelName,
@@ -228,7 +229,11 @@ export function DashboardView({ locale }: DashboardViewProps) {
   const [uploadProvider, setUploadProvider] = useState<'thirdparty' | 'discord'>('thirdparty');
   const [imageUploading, setImageUploading] = useState(false);
   const [uploadCooldownSec, setUploadCooldownSec] = useState(0);
-  const [uploadStatusMsg, setUploadStatusMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [uploadStatusMsg, setUploadStatusMsg] = useState<{
+    kind: 'ok' | 'err';
+    text: string;
+    code?: string;
+  } | null>(null);
   const [copiedImageUrl, setCopiedImageUrl] = useState(false);
 
   useEffect(() => {
@@ -1066,10 +1071,22 @@ export function DashboardView({ locale }: DashboardViewProps) {
       return;
     }
 
-    if (file.size > 8 * 1024 * 1024) {
+    if (file.size === 0) {
       setUploadStatusMsg({
         kind: 'err',
-        text: isFr ? 'Image trop volumineuse (max 8 Mo).' : 'Image too large (max 8 MB).',
+        code: 'EMPTY_FILE',
+        text: isFr ? 'Le fichier image est vide.' : 'The image file is empty.',
+      });
+      return;
+    }
+
+    if (file.size > MAX_IMAGE_UPLOAD_BYTES) {
+      setUploadStatusMsg({
+        kind: 'err',
+        code: 'FILE_TOO_LARGE',
+        text: isFr
+          ? `Image trop volumineuse (max ${MAX_IMAGE_UPLOAD_MB} Mo).`
+          : `Image too large (max ${MAX_IMAGE_UPLOAD_MB} MB).`,
       });
       return;
     }
@@ -1115,6 +1132,7 @@ export function DashboardView({ locale }: DashboardViewProps) {
         url?: string;
         hostName?: string;
         error?: string;
+        code?: string;
         retryAfterSeconds?: number;
         deduplicated?: boolean;
       };
@@ -1125,6 +1143,7 @@ export function DashboardView({ locale }: DashboardViewProps) {
         }
         setUploadStatusMsg({
           kind: 'err',
+          code: data.code,
           text:
             data.error ||
             (isFr ? "Échec de l'envoi de l'image." : 'Image upload failed.'),
@@ -1143,8 +1162,8 @@ export function DashboardView({ locale }: DashboardViewProps) {
       setUploadStatusMsg({
         kind: 'ok',
         text: isFr
-          ? `Image hébergée (${hostLabel}) — lien inséré ci-dessus.`
-          : `Image hosted (${hostLabel}) — link inserted above.`,
+          ? `Image vérifiée et hébergée (${hostLabel}) — lien inséré ci-dessus.`
+          : `Image verified and hosted (${hostLabel}) — link inserted above.`,
       });
     } catch {
       setUploadStatusMsg({
@@ -2530,8 +2549,8 @@ export function DashboardView({ locale }: DashboardViewProps) {
                         <span>
                           {imageUploading
                             ? isFr
-                              ? 'Envoi en cours…'
-                              : 'Uploading…'
+                              ? 'Vérification et envoi…'
+                              : 'Checking & uploading…'
                             : uploadCooldownSec > 0
                               ? isFr
                                 ? `Patientez ${uploadCooldownSec} s…`
@@ -2552,6 +2571,7 @@ export function DashboardView({ locale }: DashboardViewProps) {
                             {uploadStatusMsg.text}
                           </p>
                           {uploadStatusMsg.kind === 'err' &&
+                            uploadStatusMsg.code === 'THIRDPARTY_UNAVAILABLE' &&
                             uploadProvider === 'thirdparty' &&
                             detail.configured && (
                               <button
@@ -2571,11 +2591,11 @@ export function DashboardView({ locale }: DashboardViewProps) {
                         <p className="text-[11px] text-[#b9bbbe]">
                           {uploadProvider === 'discord'
                             ? isFr
-                              ? 'Envoi dans #log-logoto (PNG, JPG, GIF, WEBP — max 8 Mo)'
-                              : 'Uploads to #log-logoto (PNG, JPG, GIF, WEBP — max 8 MB)'
+                              ? `Envoi dans #log-logoto (PNG, JPG, GIF, WEBP — max ${MAX_IMAGE_UPLOAD_MB} Mo, modération auto)`
+                              : `Uploads to #log-logoto (PNG, JPG, GIF, WEBP — max ${MAX_IMAGE_UPLOAD_MB} MB, auto-moderated)`
                             : isFr
-                              ? 'Hébergeur gratuit externe (PNG, JPG, GIF, WEBP — max 8 Mo)'
-                              : 'External free host (PNG, JPG, GIF, WEBP — max 8 MB)'}
+                              ? `Hébergeur gratuit externe (PNG, JPG, GIF, WEBP — max ${MAX_IMAGE_UPLOAD_MB} Mo, modération auto)`
+                              : `External free host (PNG, JPG, GIF, WEBP — max ${MAX_IMAGE_UPLOAD_MB} MB, auto-moderated)`}
                         </p>
                       )}
                     </div>

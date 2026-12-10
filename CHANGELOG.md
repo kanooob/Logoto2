@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.3.1] - 2026-12-10 (Patch)
+
+- Remplacement du fallback Gemini par des API dédiées gratuites (Sightengine et Hugging Face Falconsai NSFW) en complément d'omni-moderation-latest
+
+## [2.3.0] - 2026-12-10 (Mineur)
+
+- Limite stricte à 8 Mo sur les uploads d'images et ajout de la modération automatique gratuite (omni-moderation-latest / Gemini)
+
 ## [2.2.0] - 2026-12-10 (Mineur)
 
 - Ajout de l'hébergeur d'images tiers Lixiod (data.lixiod.fr.eu.org) via LIXIOD_API_KEY
