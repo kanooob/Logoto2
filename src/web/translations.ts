@@ -9,7 +9,7 @@ export const ASSETS = {
 
 export const EXTERNAL_LINKS = {
   supportInvite: 'https://discord.com/invite/TPXFVYVnXe',
-  githubRepo: 'https://github.com/kanooob/Logoto',
+  githubRepo: 'https://github.com/kanooob/Logoto2',
   betterUptime: 'https://logoto.betteruptime.com/',
   discordTerms: 'https://discord.com/terms',
   discordGuidelines: 'https://discord.com/guidelines',
