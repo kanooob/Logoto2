@@ -91,6 +91,8 @@ export async function handleAboutCommand(interaction: ChatInputCommandInteractio
           PermissionsBitField.Flags.ViewChannel,
           PermissionsBitField.Flags.SendMessages,
           PermissionsBitField.Flags.EmbedLinks,
+          PermissionsBitField.Flags.AttachFiles,
+          PermissionsBitField.Flags.PinMessages,
         ],
       });
     }
@@ -106,7 +108,9 @@ export async function handleAboutCommand(interaction: ChatInputCommandInteractio
       PermissionsBitField.Flags.ManageWebhooks |
       PermissionsBitField.Flags.ViewChannel |
       PermissionsBitField.Flags.SendMessages |
-      PermissionsBitField.Flags.EmbedLinks
+      PermissionsBitField.Flags.EmbedLinks |
+      PermissionsBitField.Flags.AttachFiles |
+      PermissionsBitField.Flags.PinMessages
     ).toString();
     inviteUrl = `https://discord.com/oauth2/authorize?client_id=${encodeURIComponent(clientId)}&permissions=${perms}&scope=bot%20applications.commands`;
   }

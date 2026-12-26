@@ -1359,7 +1359,7 @@ export function DashboardView({ locale }: DashboardViewProps) {
 
   const botInviteForGuild = (guildId: string) => {
     const cid = authConfig?.clientId || '1431383390162124920';
-    return `https://discord.com/oauth2/authorize?client_id=${encodeURIComponent(cid)}&guild_id=${encodeURIComponent(guildId)}&permissions=805325872&scope=bot%20applications.commands`;
+    return `https://discord.com/oauth2/authorize?client_id=${encodeURIComponent(cid)}&guild_id=${encodeURIComponent(guildId)}&permissions=2251800619043888&scope=bot%20applications.commands`;
   };
 
   if (authLoading) {

@@ -1,5 +1,9 @@
 # Changelog
 
+## [2.4.6] - 2026-12-26 (Patch)
+
+- Ajout des permissions AttachFiles et PinMessages aux liens d'invitation du bot (2251800619043888)
+
 ## [2.4.5] - 2026-12-19 (Patch)
 
 - Réécriture des textes (site, bot, documentation, pages légales, messages d'erreur) et suppression des commentaires inutiles
