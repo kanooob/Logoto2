@@ -1,6 +1,6 @@
 export type WebLocale = 'fr' | 'en';
 
-export type PageRoute = 'home' | 'dashboard' | 'docs' | 'legal';
+export type PageRoute = 'home' | 'dashboard' | 'docs' | 'legal' | 'not-found';
 
 export type DocSectionId =
   | 'setup'

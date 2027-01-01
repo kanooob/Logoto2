@@ -13,6 +13,7 @@ import {
 import { registerDiscordAuthRoutes } from './src/server/auth.js';
 import { registerDashboardRoutes } from './src/server/dashboardRoutes.js';
 import { getSiteOriginFromRequest } from './src/server/siteDomain.js';
+import { SITEMAP_ROUTE_PAIRS, injectSeoIntoHtml } from './src/shared/seo.js';
 import { BOT_VERSION } from './src/shared/version.js';
 
 const app = express();
@@ -176,29 +177,15 @@ app.get('/sitemap.xml', (req, res) => {
   const origin = getSiteOriginFromRequest(req);
   const lastmod = new Date().toISOString().slice(0, 10);
 
-  const routePairs: Array<{ fr: string; en: string; changefreq: string; priority: string }> = [
-    { fr: '/fr', en: '/en', changefreq: 'weekly', priority: '1.0' },
-    { fr: '/fr/docs', en: '/en/docs', changefreq: 'weekly', priority: '0.8' },
-    { fr: '/fr/dashboard', en: '/en/dashboard', changefreq: 'weekly', priority: '0.7' },
-    { fr: '/fr/cgu', en: '/en/cgu', changefreq: 'monthly', priority: '0.4' },
-    { fr: '/fr/privacy', en: '/en/privacy', changefreq: 'monthly', priority: '0.4' },
-  ];
+  const urlsXml: string[] = [];
 
-  const urlsXml: string[] = [
-    `  <url>\n` +
-      `    <loc>${escapeXml(`${origin}/`)}</loc>\n` +
-      `    <lastmod>${lastmod}</lastmod>\n` +
-      `    <changefreq>weekly</changefreq>\n` +
-      `    <priority>1.0</priority>\n` +
-      `  </url>`,
-  ];
-
-  for (const pair of routePairs) {
+  for (const pair of SITEMAP_ROUTE_PAIRS) {
     const frUrl = escapeXml(`${origin}${pair.fr}`);
     const enUrl = escapeXml(`${origin}${pair.en}`);
     const alternates =
       `    <xhtml:link rel="alternate" hreflang="fr" href="${frUrl}" />\n` +
-      `    <xhtml:link rel="alternate" hreflang="en" href="${enUrl}" />`;
+      `    <xhtml:link rel="alternate" hreflang="en" href="${enUrl}" />\n` +
+      `    <xhtml:link rel="alternate" hreflang="x-default" href="${frUrl}" />`;
 
     urlsXml.push(
       `  <url>\n` +
@@ -230,6 +217,11 @@ app.get('/sitemap.xml', (req, res) => {
   res.status(200).send(xml);
 });
 
+app.get('/', (_req, res) => {
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.redirect(301, '/fr');
+});
+
 registerDiscordAuthRoutes(app, () => discordClient);
 registerDashboardRoutes(app, () => discordClient);
 
@@ -237,30 +229,109 @@ app.all(['/api/*', '/auth/*'], (_req, res) => {
   res.status(404).json({ error: 'Route introuvable.' });
 });
 
+function isStaticAssetPath(pathname: string): boolean {
+  if (
+    pathname.startsWith('/assets/') ||
+    pathname.startsWith('/src/') ||
+    pathname.startsWith('/@') ||
+    pathname.startsWith('/node_modules/')
+  ) {
+    return true;
+  }
+  return /\.(?:js|mjs|cjs|css|map|png|jpg|jpeg|webp|gif|svg|ico|woff2?|ttf|eot|json|xml|txt)$/i.test(
+    pathname
+  );
+}
+
 async function setupFrontend(): Promise<void> {
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
-      appType: 'spa',
+      appType: 'custom',
     });
     app.use(vite.middlewares);
+
+    app.get('*', async (req, res, next) => {
+      if (isStaticAssetPath(req.path)) {
+        res.status(404).type('text/plain').send('Not found');
+        return;
+      }
+      try {
+        const indexPath = path.resolve(process.cwd(), 'index.html');
+        const rawTemplate = fs.readFileSync(indexPath, 'utf8');
+        const origin = getSiteOriginFromRequest(req);
+        const { html: seoHtml, meta } = injectSeoIntoHtml(rawTemplate, req.path, origin);
+        const transformed = await vite.transformIndexHtml(req.originalUrl, seoHtml);
+
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        if (meta.statusCode === 404) {
+          res.setHeader('X-Robots-Tag', 'noindex, follow');
+        }
+        res.status(meta.statusCode).send(transformed);
+      } catch (err) {
+        next(err);
+      }
+    });
     return;
   }
 
   const indexHtmlPath = path.join(distDir, 'index.html');
+  let cachedTemplate = '';
+  let cachedMtimeMs = -1;
+
+  const getProductionTemplate = (): string | null => {
+    if (!fs.existsSync(indexHtmlPath)) return null;
+    const stats = fs.statSync(indexHtmlPath);
+    if (!cachedTemplate || stats.mtimeMs !== cachedMtimeMs) {
+      cachedTemplate = fs.readFileSync(indexHtmlPath, 'utf8');
+      cachedMtimeMs = stats.mtimeMs;
+    }
+    return cachedTemplate;
+  };
+
   if (!fs.existsSync(indexHtmlPath)) {
     console.warn(`[Logoto] Static frontend file not found at ${indexHtmlPath} — serving fallback response on GET /`);
   }
 
-  app.use(express.static(distDir, { index: false }));
+  app.use(
+    express.static(distDir, {
+      index: false,
+      setHeaders: (res, filePath) => {
+        const normalized = filePath.replaceAll('\\', '/');
+        if (normalized.includes('/assets/')) {
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        } else if (/\.(?:png|jpg|jpeg|webp|gif|svg|ico|woff2?|ttf)$/i.test(normalized)) {
+          res.setHeader('Cache-Control', 'public, max-age=604800, stale-while-revalidate=86400');
+        } else {
+          res.setHeader('Cache-Control', 'public, max-age=3600');
+        }
+      },
+    })
+  );
 
-  app.get('*', (_req, res) => {
-    if (fs.existsSync(indexHtmlPath)) {
-      res.sendFile(indexHtmlPath);
+  app.get('*', (req, res) => {
+    if (isStaticAssetPath(req.path)) {
+      res.status(404).type('text/plain').send('Not found');
       return;
     }
-    res.status(200).send(discordClient?.isReady() ? 'Bot en ligne' : 'Serveur HTTP en ligne');
+
+    const template = getProductionTemplate();
+    if (!template) {
+      res.status(200).send(discordClient?.isReady() ? 'Bot en ligne' : 'Serveur HTTP en ligne');
+      return;
+    }
+
+    const origin = getSiteOriginFromRequest(req);
+    const { html, meta } = injectSeoIntoHtml(template, req.path, origin);
+
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache');
+    if (meta.statusCode === 404) {
+      res.setHeader('X-Robots-Tag', 'noindex, follow');
+    }
+    res.status(meta.statusCode).send(html);
   });
 }
 

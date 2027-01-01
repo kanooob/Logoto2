@@ -1,5 +1,9 @@
 # Changelog
 
+## [2.5.0] - 2027-01-01 (Mineur)
+
+- SEO complet : images OG 1200x630 FR/EN, canonical et redirection 301 vers /fr, injection SSR par page, JSON-LD enrichi, page 404 bilingue et découpage du bundle
+
 ## [2.4.6] - 2026-12-26 (Patch)
 
 - Ajout des permissions AttachFiles et PinMessages aux liens d'invitation du bot (2251800619043888)

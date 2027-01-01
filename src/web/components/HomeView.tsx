@@ -71,7 +71,7 @@ export function HomeView({
       ? ASSETS.winterBanner
       : activePreset.id === 'event'
         ? ASSETS.eventBanner
-        : ASSETS.emblem;
+        : '/logo-512.png';
 
   const isFr = locale === 'fr';
 
@@ -183,6 +183,10 @@ export function HomeView({
                   src={previewBannerSrc}
                   alt={activePreset.serverName}
                   fallbackLabel="16:9"
+                  width={960}
+                  height={540}
+                  loading="eager"
+                  fetchPriority="high"
                   className="w-full h-full object-cover transition-opacity duration-200"
                 />
                 <div
@@ -201,6 +205,9 @@ export function HomeView({
                       src={previewIconSrc}
                       alt={activePreset.season}
                       fallbackLabel="1:1"
+                      width={64}
+                      height={64}
+                      loading="eager"
                       className="w-full h-full object-cover"
                     />
                   </div>

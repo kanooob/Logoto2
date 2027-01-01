@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Check, ChevronDown, Globe, LayoutDashboard, Menu, X } from 'lucide-react';
-import { ASSETS, EXTERNAL_LINKS, UI_COPY } from '../translations';
+import { EXTERNAL_LINKS, UI_COPY } from '../translations';
 import type { PageRoute, WebLocale } from '../types';
 import { ResilientImage } from './ResilientImage';
 
@@ -64,9 +64,12 @@ export function Header({ locale, route, inviteUrl, onLocaleChange, onNavigate }:
           className="flex items-center gap-2.5 text-left whitespace-nowrap shrink-0 group cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#a3ab72]"
         >
           <ResilientImage
-            src={ASSETS.emblem}
+            src="/favicon.png"
             alt="Logoto"
             fallbackLabel="L"
+            width={32}
+            height={32}
+            loading="eager"
             className="w-8 h-8 object-contain shrink-0 transition-transform duration-200 group-hover:rotate-12"
           />
           <span className="font-display text-xl font-extrabold tracking-tight text-[#F2F3F5] whitespace-nowrap shrink-0">
